@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    ksPlug_BP_GuestBridge: Koikatsu Sunshine 用。ksPlug / ksPlugVR の招待ゲストペアに KKS_BetterPenetration を適用するブリッジ。
+    ksPlug・ksPlugVR は参照しない（KsApi.cs が実行時に名前で探す）。参照するのは BepInEx・Harmony・ゲームの DLL だけ（KKS は .NET 4.6 / Unity 2019.4）。
+  -->
+  <PropertyGroup>
+    <TargetFramework>net46</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Version>1.2.0</Version>
+    <Product>ksPlug_BP_GuestBridge</Product>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <GenerateAssemblyInfo>True</GenerateAssemblyInfo>
+    <EnableDefaultItems>False</EnableDefaultItems>
+    <Configurations>Release_KKS</Configurations>
+    <Configuration Condition="'$(Configuration)' == ''">Release_KKS</Configuration>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)' == 'Release_KKS'">
+    <AssemblyName>ksPlug_BP_GuestBridge</AssemblyName>
+    <DefineConstants>KKS</DefineConstants>
+    <GameManagedPath>..\..\KoikatsuSunshine_Data\Managed</GameManagedPath>
+    <Optimize>true</Optimize>
+    <DebugType>None</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="KsPlugBPGuestBridge.cs" />
+    <Compile Include="KsApi.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="BepInEx">
+      <HintPath>..\..\BepInEx\core\BepInEx.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>..\..\BepInEx\core\0Harmony.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <!--
+      ksPlug / ksPlugVR は参照しない（KsApi.cs が実行時に名前で探す）。
+    -->
+    <Reference Include="Assembly-CSharp">
+      <HintPath>$(GameManagedPath)\Assembly-CSharp.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="Assembly-CSharp-firstpass">
+      <HintPath>$(GameManagedPath)\Assembly-CSharp-firstpass.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>$(GameManagedPath)\UnityEngine.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="$(GameManagedPath)\UnityEngine.*Module.dll">
+      <Private>False</Private>
+    </Reference>
+  </ItemGroup>
+</Project>

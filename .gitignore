@@ -1,0 +1,9 @@
+bin/
+obj/
+.vs/
+*.user
+dist/
+Deploy/
+# local build references (junctions)
+/BepInEx
+/KoikatsuSunshine_Data
