@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Reflection;
 using BepInEx;
 using HarmonyLib;
@@ -177,6 +178,31 @@ internal static class KsApi
 
 	private static Func<ChaControl, string, Transform> findInCha;
 
+	private static Mem gaPartner2;
+
+	private static Mem gaChangePosDelay;
+
+	private static Mem aiGAction;
+
+	private static Mem aiMover;
+
+	private static MethodInfo mStartSolo;
+
+	private static MethodInfo mBreakAction;
+
+	private static MethodInfo mNextPosition;
+
+	private static MethodInfo mMoverSetPosition;
+
+	private static MethodInfo mMoverTestContact;
+
+	private static MethodInfo mMoverTestObstacle;
+
+	private static bool moverResolved;
+
+	/// <summary>ノンストップ移行に必要な ksPlug の入口がそろっているか（Init 後に決まる）。</summary>
+	public static bool RotationReady;
+
 	/// <summary>VR プロセスか。VR では ksPlugVR を先に探す。</summary>
 	private static bool IsVrProcess
 	{
@@ -262,6 +288,16 @@ internal static class KsApi
 				findInCha = null;
 			}
 		}
+		gaPartner2 = new Mem(tGuestAction, "Partner2");
+		gaChangePosDelay = new Mem(tGuestAction, "changePosDelay");
+		aiGAction = new Mem(tAIGuest, "gAction");
+		aiMover = new Mem(tAIGuest, "Mover");
+		mStartSolo = ((tAIGuest != null) ? AccessTools.Method(tAIGuest, "IE_StartSoloAction") : null);
+		mBreakAction = ((tAIGuest != null) ? AccessTools.Method(tAIGuest, "BreakAction") : null);
+		mNextPosition = ((tGuestAction != null) ? AccessTools.Method(tGuestAction, "NextPosition") : null);
+		RotationReady = gaAi.Exists && gaPartner1.Exists && gaPartner2.Exists && gaChangePosDelay.Exists && aiGAction.Exists && aiMover.Exists
+			&& mStartRelation != null && mStartSolo != null && mBreakAction != null && mNextPosition != null && mDetach != null
+			&& HasKind("Piston") && HasKind("Serv") && HasKind("Piston3P") && HasKind("Serv3P") && HasKind("Mast");
 		Ready = gaAi.Exists && gaExcitation.Exists && aiCha.Exists && findInCha != null;
 		return Ready;
 	}
@@ -271,7 +307,7 @@ internal static class KsApi
 	{
 		return "Ns=" + Ns + " GuestAction=" + (tGuestAction != null) + " AIGuest=" + (tAIGuest != null) + " GenitalBoy=" + (tGenitalBoy != null) + " ChaTools=" + (tChaTools != null) + " Core=" + (tCore != null)
 			+ " | Ai=" + (gaAi != null && gaAi.Exists) + " Partner1=" + (gaPartner1 != null && gaPartner1.Exists) + " excitation=" + (gaExcitation != null && gaExcitation.Exists) + " InfoMain=" + (gaInfoMain != null && gaInfoMain.Exists)
-			+ " DetachPartners=" + (mDetach != null) + " IE_StartGuestsRelation=" + (mStartRelation != null) + " FindInCha=" + (findInCha != null) + " dealer=" + (coreDealer != null && coreDealer.Exists);
+			+ " Partner2=" + (gaPartner2 != null && gaPartner2.Exists) + " RotationReady=" + RotationReady + " DetachPartners=" + (mDetach != null) + " IE_StartGuestsRelation=" + (mStartRelation != null) + " FindInCha=" + (findInCha != null) + " dealer=" + (coreDealer != null && coreDealer.Exists);
 	}
 
 	public static bool IsGuestAction(object o)
@@ -453,6 +489,168 @@ internal static class KsApi
 	}
 
 	/// <summary>ペア関係を開始し直す（kind は "Serv" か "Piston"）。成功すれば true。</summary>
+	/// <summary>行動が Bind（机・椅子・壁など）の範囲で始まったときの範囲の名前（Binders.Family。Undefined・Lay なら空文字）。</summary>
+	public static string BindFamilyName(object ga)
+	{
+		if (ga == null)
+		{
+			return string.Empty;
+		}
+		try
+		{
+			object v = Traverse.Create(ga).Field("bindFamilyAtStart").GetValue();
+			string s = (v != null) ? v.ToString() : string.Empty;
+			return (s == "Undefined" || s == "Lay") ? string.Empty : s;
+		}
+		catch (Exception)
+		{
+			return string.Empty;
+		}
+	}
+
+	private static readonly Dictionary<string, int> mouthServiceCache = new Dictionary<string, int>();
+
+	private static string mouthServiceCacheKey = string.Empty;
+
+	/// <summary>Bind の範囲（Desk・Sit・Wall）で使える口の奉仕の体位の数（ksPlug の Service.GetAvailableAnims と同じ条件）。
+	/// 口の奉仕が 0 件だと、Service の IE_Init が空の一覧から選んで例外になるため、切り替える前に確かめる。数えられなければ -1。</summary>
+	public static int ServiceMouthCount(string family)
+	{
+		try
+		{
+			object dealer = Dealer();
+			object hctrl = (dealer != null) ? (Traverse.Create(dealer).Property("HCtrl").GetValue() ?? Traverse.Create(dealer).Field("HCtrl").GetValue()) : null;
+			IEnumerable infos = (hctrl != null) ? ((Traverse.Create(hctrl).Property("HAnimInfos").GetValue() ?? Traverse.Create(hctrl).Field("HAnimInfos").GetValue()) as IEnumerable) : null;
+			if (infos == null)
+			{
+				return -1;
+			}
+			string[] keys;
+			if (family == "Sit")
+			{
+				keys = new string[2] { "Sit", "Toilet" };
+			}
+			else if (family == "Desk")
+			{
+				keys = new string[1] { "Desk" };
+			}
+			else if (family == "Wall")
+			{
+				keys = new string[3] { "Wall", "Fence", "Train" };
+			}
+			else
+			{
+				return -1;
+			}
+			int count = 0;
+			foreach (object info in infos)
+			{
+				if (info == null)
+				{
+					continue;
+				}
+				Traverse t = Traverse.Create(info);
+				object ctx = t.Field("ctx").GetValue() ?? t.Property("ctx").GetValue();
+				string plugName = (t.Field("plugName").GetValue() ?? t.Property("plugName").GetValue()) as string;
+				bool isSp = (t.Field("isSpSrv").GetValue() ?? t.Property("isSpSrv").GetValue()) is bool b && b;
+				object animList = t.Field("animList").GetValue() ?? t.Property("animList").GetValue();
+				if (ctx == null || ctx.ToString() != "Service" || string.IsNullOrEmpty(plugName) || isSp || animList == null)
+				{
+					continue;
+				}
+				bool match = false;
+				for (int i = 0; i < keys.Length; i++)
+				{
+					if (plugName.Contains(keys[i]))
+					{
+						match = true;
+					}
+				}
+				if (!match)
+				{
+					continue;
+				}
+				object pf1 = Traverse.Create(animList).Field("paramFemale1").GetValue();
+				object pf1Path = (pf1 != null) ? Traverse.Create(pf1).Field("path").GetValue() : null;
+				string pf1File = (pf1Path != null) ? (Traverse.Create(pf1Path).Field("file").GetValue() as string) : null;
+				if (!string.IsNullOrEmpty(pf1File))
+				{
+					continue;
+				}
+				object kind = Traverse.Create(animList).Field("kindHoushi").GetValue();
+				if (kind != null && !(kind is int))
+				{
+					return -1;
+				}
+				if (kind is int && (int)kind == 1)
+				{
+					count++;
+				}
+			}
+			return count;
+		}
+		catch (Exception)
+		{
+			return -1;
+		}
+	}
+
+	/// <summary>StartRelation と同じだが、Bind の範囲（bindFamilyAtStart・bindRotAtStart）を新しい行動に引き継ぐ（1.3.3）。
+	/// ksPlug の IE_StartGuestsRelation は、元の行動が Bound のときしか範囲を引き継がないので、机・椅子の Piston/Service から呼ぶと範囲が Undefined になり、
+	/// 横・立ちの体位になって浮く。新しい行動の IE_Init は 1 フレーム以上待ってから体位の一覧を作るので、作成と同じ呼び出しの中で範囲を入れれば間に合う。</summary>
+	public static bool StartRelationKeepBind(object ga, string kind)
+	{
+		object ai = Ai(ga);
+		MonoBehaviour host = ai as MonoBehaviour;
+		if (host == null || BindFamilyName(ga).Length == 0)
+		{
+			return StartRelation(ga, kind);
+		}
+		try
+		{
+			Traverse old = Traverse.Create(ga);
+			object fam = old.Field("bindFamilyAtStart").GetValue();
+			object rot = old.Field("bindRotAtStart").GetValue();
+			bool byUser = StartByUser(ga);
+			IEnumerator inner = RelationRoutine(ai, Ai(Partner1(ga)), kind, byUser, null);
+			if (inner == null)
+			{
+				return false;
+			}
+			host.StartCoroutine(KeepBindRoutine(inner, ai, fam, rot, byUser));
+			return true;
+		}
+		catch (Exception)
+		{
+			return false;
+		}
+	}
+
+	private static IEnumerator KeepBindRoutine(IEnumerator inner, object ai, object fam, object rot, bool byUser)
+	{
+		while (inner.MoveNext())
+		{
+			yield return inner.Current;
+		}
+		try
+		{
+			object action = GAction(ai);
+			if (action != null)
+			{
+				Traverse t = Traverse.Create(action);
+				t.Field("bindFamilyAtStart").SetValue(fam);
+				t.Field("bindRotAtStart").SetValue(rot);
+				if (!byUser)
+				{
+					SetLoops(action, 2);
+				}
+			}
+		}
+		catch (Exception)
+		{
+		}
+	}
+
 	public static bool StartRelation(object ga, string kind)
 	{
 		object obj = Ai(ga);
@@ -513,6 +711,329 @@ internal static class KsApi
 			return null;
 		}
 		return coreDealer.Get(null);
+	}
+
+	private static bool HasKind(string name)
+	{
+		if (tGaKind == null)
+		{
+			return false;
+		}
+		try
+		{
+			Enum.Parse(tGaKind, name);
+			return true;
+		}
+		catch (Exception)
+		{
+			return false;
+		}
+	}
+
+	public static object Partner2(object ga)
+	{
+		if (gaPartner2 == null)
+		{
+			return null;
+		}
+		return gaPartner2.Get(ga);
+	}
+
+	public static void SetChangePosDelay(object ga, float v)
+	{
+		if (gaChangePosDelay != null)
+		{
+			gaChangePosDelay.Set(ga, v);
+		}
+	}
+
+	/// <summary>ChaControl に付いている AIGuest（無ければ null）。</summary>
+	public static object AiOfCha(ChaControl cha)
+	{
+		if (cha == null || tAIGuest == null)
+		{
+			return null;
+		}
+		return cha.GetComponent(tAIGuest);
+	}
+
+	/// <summary>AIGuest の現在の行動（gAction）。</summary>
+	public static object GAction(object ai)
+	{
+		if (ai == null || aiGAction == null)
+		{
+			return null;
+		}
+		return aiGAction.Get(ai);
+	}
+
+	/// <summary>AIGuest の現在の行動の種類（GuestAction.Type の名前。行動していなければ空文字）。</summary>
+	public static string ActionKind(object ai)
+	{
+		object obj = GAction(ai);
+		if (obj == null || !IsAlive(obj))
+		{
+			return string.Empty;
+		}
+		object obj2 = Traverse.Create(obj).Property("Typ").GetValue();
+		return (obj2 != null) ? obj2.ToString() : string.Empty;
+	}
+
+	public static bool InAction(object ai)
+	{
+		object obj = GAction(ai);
+		UnityEngine.Object obj2 = obj as UnityEngine.Object;
+		return obj != null && (obj2 == null || obj2 != null);
+	}
+
+	/// <summary>ペア関係を開始する処理（IEnumerator）を作る。呼び出し側がコルーチンとして動かす。</summary>
+	public static IEnumerator RelationRoutine(object maleAi, object partnerAi, string kind, bool startByUser, object partner2Ai)
+	{
+		if (mStartRelation == null || tGaKind == null || maleAi == null || partnerAi == null)
+		{
+			return null;
+		}
+		try
+		{
+			object obj = Enum.Parse(tGaKind, kind);
+			return mStartRelation.Invoke(null, new object[6] { maleAi, partnerAi, obj, startByUser, Type.Missing, partner2Ai }) as IEnumerator;
+		}
+		catch (Exception)
+		{
+			return null;
+		}
+	}
+
+	/// <summary>単独の行動（Mast など）を開始する処理を作る。</summary>
+	public static IEnumerator SoloRoutine(object ai, string kind, bool startByUser, float wait)
+	{
+		if (mStartSolo == null || tGaKind == null || ai == null)
+		{
+			return null;
+		}
+		try
+		{
+			object obj = Enum.Parse(tGaKind, kind);
+			return mStartSolo.Invoke(null, new object[5] { ai, obj, startByUser, wait, 0 }) as IEnumerator;
+		}
+		catch (Exception)
+		{
+			return null;
+		}
+	}
+
+	/// <summary>AIGuest.BreakAction(false)。ksPlug の公式の入口（Mast などの単独行動は gAction を破棄、グループは解散）。</summary>
+	public static void BreakAction(object ai)
+	{
+		if (mBreakAction == null || ai == null)
+		{
+			return;
+		}
+		try
+		{
+			mBreakAction.Invoke(ai, new object[1] { false });
+		}
+		catch (Exception)
+		{
+		}
+	}
+
+	/// <summary>行動の体位を 1 つ進める（NextPosition(changeTyp, backward)）。</summary>
+	public static bool NextPosition(object ga, bool changeTyp, bool backward)
+	{
+		if (mNextPosition == null || ga == null)
+		{
+			return false;
+		}
+		try
+		{
+			mNextPosition.Invoke(ga, new object[2] { changeTyp, backward });
+			return true;
+		}
+		catch (Exception)
+		{
+			return false;
+		}
+	}
+
+	/// <summary>MMF（PistonMultiMales）の体位の一覧（静的フィールド availableLay3P）。無ければ null。</summary>
+	public static System.Collections.IList PoseList(object ga)
+	{
+		if (ga == null)
+		{
+			return null;
+		}
+		try
+		{
+			FieldInfo fieldInfo = AccessTools.Field(ga.GetType(), "availableLay3P");
+			return (fieldInfo != null) ? (fieldInfo.GetValue(null) as System.Collections.IList) : null;
+		}
+		catch (Exception)
+		{
+			return null;
+		}
+	}
+
+	/// <summary>行動が選べる体位の一覧（GuestAction.GetAvailableAnimInfos。Piston は availableAll、3P は Lay/Sit の一覧、Service は手・口・胸など）。無ければ null。</summary>
+	public static System.Collections.IList AvailableAnimInfos(object ga)
+	{
+		if (ga == null)
+		{
+			return null;
+		}
+		try
+		{
+			MethodInfo methodInfo = AccessTools.Method(ga.GetType(), "GetAvailableAnimInfos");
+			return (methodInfo != null) ? (methodInfo.Invoke(ga, null) as System.Collections.IList) : null;
+		}
+		catch (Exception)
+		{
+			return null;
+		}
+	}
+
+	private static PropertyInfo curStateProp;
+
+	private static MethodInfo adaptIksMethod;
+
+	private static Type curStateOwner;
+
+	/// <summary>見た目の状態（Animator の CrossFade）に合わせて、ksPlug の IK の目標だけを切り替える（1.3.3）。
+	/// ksPlug の IK は CurState の名前で表を引く（AdaptIksToState）。CurState を一時的に目標の状態にして呼び、すぐ元に戻す。
+	/// CurState は変わらないので、ksPlug の Update が状態を巻き戻すことは無い。状態の名前が enum に無いときは何もしない。</summary>
+	public static bool SyncIkToState(object ga, string stateName)
+	{
+		if (ga == null || string.IsNullOrEmpty(stateName))
+		{
+			return false;
+		}
+		try
+		{
+			Type type = ga.GetType();
+			if (curStateOwner != type)
+			{
+				curStateOwner = type;
+				curStateProp = AccessTools.Property(type, "CurState");
+				adaptIksMethod = AccessTools.Method(type, "AdaptIksToState", Type.EmptyTypes);
+			}
+			if (curStateProp == null || adaptIksMethod == null || !Enum.IsDefined(curStateProp.PropertyType, stateName))
+			{
+				return false;
+			}
+			MethodInfo setter = curStateProp.GetSetMethod(true);
+			if (setter == null)
+			{
+				return false;
+			}
+			object old = curStateProp.GetValue(ga, null);
+			try
+			{
+				setter.Invoke(ga, new object[1] { Enum.Parse(curStateProp.PropertyType, stateName) });
+				adaptIksMethod.Invoke(ga, null);
+			}
+			finally
+			{
+				setter.Invoke(ga, new object[1] { old });
+			}
+			return true;
+		}
+		catch (Exception)
+		{
+			return false;
+		}
+	}
+
+	/// <summary>行動の現在の状態名（CurState）。読めなければ空文字。</summary>
+	public static string CurStateName(object ga)
+	{
+		try
+		{
+			PropertyInfo p = AccessTools.Property(ga.GetType(), "CurState");
+			object v = (p != null) ? p.GetValue(ga, null) : null;
+			return (v != null) ? v.ToString() : string.Empty;
+		}
+		catch (Exception)
+		{
+			return string.Empty;
+		}
+	}
+
+	/// <summary>指定した体位へ直接切り替える（ksPlug の非公開メソッド ChangeAnimation(AnimInfo)）。無ければ false。</summary>
+	public static bool ChangeAnimation(object ga, object anim)
+	{
+		if (ga == null || anim == null)
+		{
+			return false;
+		}
+		try
+		{
+			MethodInfo methodInfo = AccessTools.Method(ga.GetType(), "ChangeAnimation", new Type[1] { anim.GetType() });
+			if (methodInfo == null)
+			{
+				return false;
+			}
+			methodInfo.Invoke(ga, new object[1] { anim });
+			return true;
+		}
+		catch (Exception)
+		{
+			return false;
+		}
+	}
+
+	private static object MoverOf(object ai)
+	{
+		if (ai == null || aiMover == null)
+		{
+			return null;
+		}
+		object obj = aiMover.Get(ai);
+		if (obj != null && !moverResolved)
+		{
+			moverResolved = true;
+			Type type = obj.GetType();
+			mMoverSetPosition = AccessTools.Method(type, "SetMoverPosition");
+			mMoverTestContact = AccessTools.Method(type, "TestContact");
+			mMoverTestObstacle = AccessTools.Method(type, "TestObstacle");
+		}
+		return obj;
+	}
+
+	/// <summary>ksPlug の Mover で位置を動かし、接地（TestContact）と障害物（TestObstacle）を確かめる。成功なら true。失敗したら元の位置に戻す。</summary>
+	public static bool TryPlace(object ai, ChaControl cha, Vector3 pos, Quaternion rot)
+	{
+		object obj = MoverOf(ai);
+		if (obj == null || mMoverSetPosition == null || mMoverTestContact == null || cha == null)
+		{
+			return false;
+		}
+		Vector3 position = cha.transform.position;
+		Quaternion rotation = cha.transform.rotation;
+		try
+		{
+			mMoverSetPosition.Invoke(obj, new object[2] { pos, rot });
+			bool flag = mMoverTestContact.Invoke(obj, new object[1] { false }) is bool b && b;
+			if (flag && mMoverTestObstacle != null && mMoverTestObstacle.Invoke(obj, null) is bool b2 && b2)
+			{
+				flag = false;
+			}
+			if (!flag)
+			{
+				mMoverSetPosition.Invoke(obj, new object[2] { position, rotation });
+			}
+			return flag;
+		}
+		catch (Exception)
+		{
+			try
+			{
+				mMoverSetPosition.Invoke(obj, new object[2] { position, rotation });
+			}
+			catch (Exception)
+			{
+			}
+			return false;
+		}
 	}
 
 	/// <summary>主役の男性の ChaControl。</summary>

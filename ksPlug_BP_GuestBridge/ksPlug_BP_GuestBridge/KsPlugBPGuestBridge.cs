@@ -11,7 +11,7 @@ using BepInEx.Logging;
 using HarmonyLib;
 using UnityEngine;
 
-[BepInPlugin("custom.kks.ksplug.bp.guestbridge", "ksPlug BP Guest Bridge", "1.2.0")]
+[BepInPlugin("custom.kks.ksplug.bp.guestbridge", "ksPlug BP Guest Bridge", "1.3.3")]
 [BepInDependency("ksPlug.Katarsys", BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency("ksPlugVR.Katarsys", BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency("animal42069.KKSbetterpenetration", BepInDependency.DependencyFlags.HardDependency)]
@@ -116,6 +116,9 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 
 	private static Dictionary<ChaControl, float> guestMouthTargets;
 
+	/// <summary>口の開きを上書きする前の OpenMin / OpenMax（1.3.2。上書きをやめるとき元に戻す）。</summary>
+	private static Dictionary<ChaControl, Vector2> guestMouthOriginal = new Dictionary<ChaControl, Vector2>();
+
 	private static Dictionary<FaceBlendShape, ChaControl> fbsToGuestMap;
 
 	private static ConfigEntry<float> cfgAnalRate;
@@ -125,6 +128,18 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 	private static ConfigEntry<float> cfgServiceToPistonRate;
 
 	private static Queue<string> recentAnimNames;
+
+	private static ConfigEntry<bool> cfgMmfRandomPose;
+
+	private static ConfigEntry<bool> cfgThreePStateRandom;
+
+	private static ConfigEntry<bool> cfgSkinRefreshTextures;
+
+	private static readonly Queue<object> recentMmfPoses = new Queue<object>();
+
+	private static readonly HashSet<Component> skinDirty = new HashSet<Component>();
+
+	private static readonly Dictionary<Type, MethodInfo> skinRefreshMethods = new Dictionary<Type, MethodInfo>();
 
 	private static Dictionary<ChaControl, List<Behaviour>> disabledBreastBones;
 
@@ -468,6 +483,9 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		thisInstance = this;
 		Log = base.Logger;
 		cfgEnableGuestSkinEffects = base.Config.Bind("General", "招待キャラのSkinEffects連動有効化", defaultValue: true, "招待女性の汗・紅潮・中出し汁・ぶっかけ・よだれ・涙を自動反映します");
+		cfgSkinRefreshTextures = base.Config.Bind("General", "招待キャラのSkinEffectsの見た目を更新", defaultValue: true, "招待女性の肌エフェクトの値を変えたあと、SkinEffects のテクスチャ更新も呼びます（1.3.1。値を変えても見た目が変わらない環境の対策。重く感じる場合はオフ）");
+		cfgThreePStateRandom = base.Config.Bind("AI Behavior", "3Pの強弱（弱・強）をランダムに切り替える", defaultValue: true, "招待バディの 3P で、弱・強の動きを乱数で切り替えます（1.3.3）。見た目を変えたあと、ksPlug の IK（手の位置など）も同じ状態に合わせます。崩れる体位があるときはオフ（その場合、速度のランダム化だけが効きます）");
+		cfgMmfRandomPose = base.Config.Bind("AI Behavior", "MMFの体位をランダムに切り替える", defaultValue: false, "招待バディの MMF（男2人・女1人）で、絶頂のあとに MMF の体位の中から別の体位を選んで続けます（1.3.1。既定はオフ。元の動作は同じ体位のまま続けるか離脱）");
 		cfgVaginalOpenBoost = base.Config.Bind("General", "膣・アナルの開閉強調倍率", 1.35f, new ConfigDescription("招待女性のピストン深度に応じた膣・アナルの開閉強調倍率（1.0で標準）", new AcceptableValueRange<float>(1f, 3f)));
 		cfgPistonDurationMultiplier = base.Config.Bind("AI Behavior", "挿入の継続時間倍率", 2f, new ConfigDescription("招待バディの【挿入】が絶頂（射精）するまでの時間倍率（2.0で2倍長持ち、1.0で標準）", new AcceptableValueRange<float>(0.5f, 5f)));
 		cfgServiceDurationMultiplier = base.Config.Bind("AI Behavior", "奉仕の継続時間倍率", 1.5f, new ConfigDescription("招待バディの【奉仕（フェラ等）】が終了するまでの時間倍率（1.5で1.5倍長持ち、1.0で標準）", new AcceptableValueRange<float>(0.5f, 5f)));
@@ -491,6 +509,9 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		cfgHotkeyTogglePause = base.Config.Bind("Pose Offset Editor", "バディ体位の一時停止キー", new KeyboardShortcut(KeyCode.F8), new ConfigDescription("招待バディの動きと体位進行を一時停止/再開するショートカットキー", null));
 		cfgGuestActionDiagnostics = base.Config.Bind("Debug", "招待ペアの診断ログ", false, "招待ペア（挿入・奉仕）の興奮値・状態・体位の追跡を、一定間隔と絶頂の前後でログに出します。不具合の調査用です。通常はオフのままにしてください（オンにするとログが増えます）");
 		cfgGuestActionDiagInterval = base.Config.Bind("Debug", "招待ペアの診断ログの間隔(秒)", 10f, new ConfigDescription("診断ログを出す間隔", new AcceptableValueRange<float>(2f, 60f)));
+		BuddyRotation.BindConfig(base.Config);
+		BallBones.BindConfig(base.Config);
+		BuddyRotation.Host = this;
 		LoadPoseOffsetsFromFile();
 		if (!KsApi.Init())
 		{
@@ -559,6 +580,9 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 					}
 				}
 			}
+			PatchThreePAction(harmony, "HSession.GuestActions.Piston3P", "IE_Insert", "Piston3P_FinishMoveNext_Prefix");
+			PatchThreePAction(harmony, "HSession.GuestActions.Service3P", "IE_Start", "Service3P_FinishMoveNext_Prefix");
+			PatchMmfFinish(harmony);
 			MethodInfo methodStateDuration = AccessTools.Method(KsApi.tChaTools, "StateDuration");
 			if (methodStateDuration != null)
 			{
@@ -906,6 +930,7 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		maleColliderTimers = new Dictionary<ChaControl, float>();
 		disabledCollidersByMale = new Dictionary<ChaControl, List<Behaviour>>();
 		tempMaleKeys = new List<ChaControl>();
+		RestoreAllGuestMouths();
 		guestMouthTargets = new Dictionary<ChaControl, float>();
 		fbsToGuestMap = new Dictionary<FaceBlendShape, ChaControl>();
 		recentAnimNames = new Queue<string>();
@@ -1116,6 +1141,7 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		{
 			isInternalCall = false;
 		}
+		BallBones.Apply(GuestMales());
 	}
 
 	private void LateUpdate()
@@ -1323,7 +1349,53 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		UpdateGuestVoices();
 		UpdateGuestActionSE();
 		UpdateGuestSkinEffects();
+		FlushSkinTextures();
 		UpdateGuestActionDiagnostics();
+	}
+
+	/// <summary>口の開きの上書きをやめ、元の OpenMin / OpenMax に戻す（1.3.2）。主役側に加わった子や、リセット時に呼ぶ。
+	/// 戻さないと OpenMin = OpenMax = 0 のままになり、ゲーム本来の口パクが効かず口が閉じたままになる。</summary>
+	private static void ReleaseGuestMouth(ChaControl cha)
+	{
+		if (cha == null)
+		{
+			return;
+		}
+		try
+		{
+			if (guestMouthOriginal.TryGetValue(cha, out var orig) && cha.mouthCtrl != null)
+			{
+				if (mouthOpenMinField != null)
+				{
+					mouthOpenMinField.SetValue(cha.mouthCtrl, orig.x);
+				}
+				if (mouthOpenMaxField != null)
+				{
+					mouthOpenMaxField.SetValue(cha.mouthCtrl, orig.y);
+				}
+			}
+		}
+		catch (Exception)
+		{
+		}
+		guestMouthOriginal.Remove(cha);
+		if (guestMouthTargets != null)
+		{
+			guestMouthTargets.Remove(cha);
+		}
+	}
+
+	private static void RestoreAllGuestMouths()
+	{
+		if (guestMouthOriginal == null || guestMouthOriginal.Count == 0)
+		{
+			return;
+		}
+		List<ChaControl> keys = new List<ChaControl>(guestMouthOriginal.Keys);
+		for (int i = 0; i < keys.Count; i++)
+		{
+			ReleaseGuestMouth(keys[i]);
+		}
 	}
 
 	private static void SetGuestMouthOpen(ChaControl cha, float openValue)
@@ -1360,6 +1432,10 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 				Type type = cha.mouthCtrl.GetType();
 				mouthOpenMinField = AccessTools.Field(type, "OpenMin");
 				mouthOpenMaxField = AccessTools.Field(type, "OpenMax");
+			}
+			if (!guestMouthOriginal.ContainsKey(cha) && mouthOpenMinField != null && mouthOpenMaxField != null)
+			{
+				guestMouthOriginal[cha] = new Vector2((float)mouthOpenMinField.GetValue(cha.mouthCtrl), (float)mouthOpenMaxField.GetValue(cha.mouthCtrl));
 			}
 			if (mouthOpenMinField != null)
 			{
@@ -1524,7 +1600,12 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 
 	private static void UpdateAllGuestMouths()
 	{
-		if (registeredFemales.Count <= 1 || ((uint)Time.frameCount & (true ? 1u : 0u)) != 0)
+		if (registeredFemales.Count <= 1)
+		{
+			RestoreAllGuestMouths();
+			return;
+		}
+		if (((uint)Time.frameCount & (true ? 1u : 0u)) != 0)
 		{
 			return;
 		}
@@ -1532,13 +1613,16 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		for (int i = 0; i < registeredFemales.Count; i++)
 		{
 			ChaControl chaControl = registeredFemales[i];
-			if (chaControl == null || IsMainSideFemale(chaControl))
+			if (chaControl == null)
 			{
 				continue;
 			}
-			if (chaControl.animBody != null && chaControl.animBody.GetCurrentAnimatorStateInfo(0).shortNameHash == hashIdle)
+			if (IsMainSideFemale(chaControl))
 			{
-				SetGuestMouthOpen(chaControl, 0f);
+				if (guestMouthOriginal.ContainsKey(chaControl))
+				{
+					ReleaseGuestMouth(chaControl);
+				}
 				continue;
 			}
 			if (femaleToPairMap.TryGetValue(chaControl, out var value) && value != null && value.targetMode == "Mouth")
@@ -1621,12 +1705,29 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		return list[UnityEngine.Random.Range(0, list.Count)];
 	}
 
+	/// <summary>Piston → Service に切り替えてよいか（1.3.3）。机・椅子・壁などの Bind 中は、その範囲に口の奉仕の体位があるときだけ。無ければ Piston のまま体位を変える。</summary>
+	private static bool CanSwitchToService(object action)
+	{
+		string family = KsApi.BindFamilyName(action);
+		if (family.Length == 0)
+		{
+			return true;
+		}
+		int count = KsApi.ServiceMouthCount(family);
+		if (count == 0)
+		{
+			Log.LogInfo("[BP Bridge] Bind 中（" + family + "）に使える奉仕の体位が無いため、Piston のまま続けます。");
+			return false;
+		}
+		return true;
+	}
+
 	private static bool Piston_FinishMoveNext_Prefix(object __instance, ref bool __result)
 	{
 		Traverse traverse = Traverse.Create(__instance);
 		int value = traverse.Field("<>1__state").GetValue<int>();
 		object value2 = traverse.Field("<>4__this").GetValue();
-		if (value >= 5 && KsApi.IsAlive(value2) && traverse.Field("<>2__current").GetValue() is WaitForEndOfFrame)
+		if (value >= 1 && KsApi.IsAlive(value2) && traverse.Field("<>2__current").GetValue() is WaitForEndOfFrame)
 		{
 			traverse.Field("<>1__state").SetValue(-1);
 			LogGuestDiag("Piston の絶頂が最後まで完了: " + DescribeGuestAction(value2));
@@ -1676,6 +1777,11 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 					TriggerGuestCreampieSkinEffect(cha, flag);
 				}
 			}
+			if (BuddyRotation.TryStart(value2, "Piston"))
+			{
+				__result = false;
+				return false;
+			}
 			bool startByUser = KsApi.StartByUser(value2);
 			int loops = KsApi.Loops(value2);
 			if (!startByUser && loops <= 0)
@@ -1688,10 +1794,10 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 				{
 					KsApi.SetLoops(value2, Mathf.Max(loops - 1, 0));
 				}
-				if (partner1 != null && UnityEngine.Random.Range(0f, 100f) < cfgPistonToServiceRate.Value)
+				if (partner1 != null && UnityEngine.Random.Range(0f, 100f) < cfgPistonToServiceRate.Value && CanSwitchToService(value2))
 				{
 					Log.LogInfo("[BP Bridge] Switching Piston -> Service.");
-					KsApi.StartRelation(value2, "Serv");
+					KsApi.StartRelationKeepBind(value2, "Serv");
 				}
 				else
 				{
@@ -1745,12 +1851,17 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		Traverse traverse = Traverse.Create(__instance);
 		int value = traverse.Field("<>1__state").GetValue<int>();
 		object value2 = traverse.Field("<>4__this").GetValue();
-		if (value >= 5 && KsApi.IsAlive(value2) && traverse.Field("<>2__current").GetValue() is WaitForEndOfFrame)
+		if (value >= 1 && KsApi.IsAlive(value2) && traverse.Field("<>2__current").GetValue() is WaitForEndOfFrame)
 		{
 			traverse.Field("<>1__state").SetValue(-1);
 			LogGuestDiag("Service の終了が最後まで完了: " + DescribeGuestAction(value2));
 			KsApi.SetExcitation(value2, 0f);
 			Traverse.Create(value2).Field("inFinish").SetValue(false);
+			if (BuddyRotation.TryStart(value2, "Service"))
+			{
+				__result = false;
+				return false;
+			}
 			bool startByUser = KsApi.StartByUser(value2);
 			int loops = KsApi.Loops(value2);
 			object partner1 = KsApi.Partner1(value2);
@@ -1767,18 +1878,338 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 				if (partner1 != null && UnityEngine.Random.Range(0f, 100f) < cfgServiceToPistonRate.Value)
 				{
 					Log.LogInfo("[BP Bridge] Switching Service -> Piston.");
-					KsApi.StartRelation(value2, "Piston");
+					KsApi.StartRelationKeepBind(value2, "Piston");
 				}
 				else if (partner1 != null)
 				{
 					Log.LogInfo("[BP Bridge] Restarting Service safely via IE_StartGuestsRelation.");
-					KsApi.StartRelation(value2, "Serv");
+					KsApi.StartRelationKeepBind(value2, "Serv");
 				}
 			}
 			__result = false;
 			return false;
 		}
 		return true;
+	}
+
+	/// <summary>3P の IE_Finish の最後の yield か。状態番号ではなく、最後の yield（WaitForEndOfFrame）で判定する（ksPlug の版で番号が変わっても動く）。</summary>
+	private static bool IsFinalFinishStep(object enumerator, out object action)
+	{
+		action = null;
+		Traverse traverse = Traverse.Create(enumerator);
+		if (traverse.Field("<>1__state").GetValue<int>() < 1)
+		{
+			return false;
+		}
+		if (!(traverse.Field("<>2__current").GetValue() is WaitForEndOfFrame))
+		{
+			return false;
+		}
+		action = traverse.Field("<>4__this").GetValue();
+		return KsApi.IsAlive(action);
+	}
+
+	private static bool Piston3P_FinishMoveNext_Prefix(object __instance, ref bool __result)
+	{
+		return ThreePFinish(__instance, ref __result, "Piston3P");
+	}
+
+	private static bool Service3P_FinishMoveNext_Prefix(object __instance, ref bool __result)
+	{
+		return ThreePFinish(__instance, ref __result, "Service3P");
+	}
+
+	/// <summary>3P の絶頂が最後まで終わったとき。中出しのエフェクトを足し、移行が有効なら次の行為へ。無効・不成立なら ksPlug の元の末尾に任せる。</summary>
+	private static bool ThreePFinish(object enumerator, ref bool result, string kind)
+	{
+		if (!IsFinalFinishStep(enumerator, out var action))
+		{
+			return true;
+		}
+		LogGuestDiag(kind + " の絶頂が最後まで完了: " + DescribeGuestAction(action));
+		try
+		{
+			ApplyThreePCreampie(action);
+		}
+		catch (Exception ex)
+		{
+			Log.LogWarning("[BP Bridge] 3P の中出しエフェクトで例外: " + ex.Message);
+		}
+		if (BuddyRotation.TryStart(action, kind))
+		{
+			Traverse.Create(enumerator).Field("<>1__state").SetValue(-1);
+			Traverse.Create(action).Field("inFinish").SetValue(false);
+			result = false;
+			return false;
+		}
+		return true;
+	}
+
+	/// <summary>3P の中出し: ksPlug が汁を付ける側（体位名に sw を含めば相手2、そうでなければ相手1）の女性に、肌エフェクトを足す。</summary>
+	private static void ApplyThreePCreampie(object action)
+	{
+		if (cfgEnableGuestSkinEffects == null || !cfgEnableGuestSkinEffects.Value)
+		{
+			return;
+		}
+		object animObj = KsApi.Anim(action);
+		string plugName = string.Empty;
+		if (animObj != null)
+		{
+			Traverse traverse = Traverse.Create(animObj);
+			plugName = ((traverse.Property("plugName").GetValue() ?? traverse.Field("plugName").GetValue()) as string) ?? string.Empty;
+		}
+		ChaControl chaControl = KsApi.Cha(plugName.Contains("sw") ? KsApi.Partner2(action) : KsApi.Partner1(action));
+		if (chaControl != null && !IsMainSideFemale(chaControl))
+		{
+			TriggerGuestCreampieSkinEffect(chaControl, isAnal: false);
+		}
+	}
+
+	/// <summary>MMF（PistonMultiMales）の絶頂が最後まで終わったとき（1.3.1）。中出しのエフェクトを足し、設定が有効なら体位を選び直してから、ksPlug の元の末尾（次の挿入・離脱）に任せる。</summary>
+	private static bool PistonMultiMales_FinishMoveNext_Prefix(object __instance, ref bool __result)
+	{
+		if (!IsFinalFinishStep(__instance, out var action))
+		{
+			return true;
+		}
+		LogGuestDiag("PistonMultiMales の絶頂が最後まで完了: " + DescribeGuestAction(action));
+		try
+		{
+			if (cfgEnableGuestSkinEffects != null && cfgEnableGuestSkinEffects.Value)
+			{
+				ChaControl chaControl = KsApi.PartnerCha(action);
+				if (chaControl != null && !IsMainSideFemale(chaControl))
+				{
+					TriggerGuestCreampieSkinEffect(chaControl, isAnal: false);
+				}
+			}
+			if (cfgMmfRandomPose != null && cfgMmfRandomPose.Value && (KsApi.StartByUser(action) || KsApi.Loops(action) > 0))
+			{
+				ChangeRandomMmfPose(action);
+			}
+		}
+		catch (Exception ex)
+		{
+			Log.LogWarning("[BP Bridge] MMF の絶頂後の処理で例外: " + ex.Message);
+		}
+		return true;
+	}
+
+	/// <summary>MMF の体位を、今の体位と直近の数回を避けてランダムに選び直す。ksPlug の末尾が続けて IE_Insert を始める。</summary>
+	private static void ChangeRandomMmfPose(object action)
+	{
+		System.Collections.IList list = KsApi.PoseList(action);
+		if (list == null || list.Count < 2)
+		{
+			return;
+		}
+		object current = KsApi.Anim(action);
+		List<object> fresh = new List<object>();
+		List<object> others = new List<object>();
+		for (int i = 0; i < list.Count; i++)
+		{
+			object item = list[i];
+			if (item != null && item != current)
+			{
+				others.Add(item);
+				if (!recentMmfPoses.Contains(item))
+				{
+					fresh.Add(item);
+				}
+			}
+		}
+		List<object> pool = ((fresh.Count > 0) ? fresh : others);
+		if (pool.Count == 0)
+		{
+			return;
+		}
+		object pick = pool[UnityEngine.Random.Range(0, pool.Count)];
+		if (current != null && !recentMmfPoses.Contains(current))
+		{
+			recentMmfPoses.Enqueue(current);
+		}
+		while (recentMmfPoses.Count > Mathf.Max(1, Mathf.Min(4, list.Count - 1)))
+		{
+			recentMmfPoses.Dequeue();
+		}
+		if (!KsApi.ChangeAnimation(action, pick))
+		{
+			return;
+		}
+		poseBaseKeyCache.Clear();
+		ChaControl chaControl = KsApi.PartnerCha(action);
+		if (chaControl != null && femaleToPairMap.TryGetValue(chaControl, out var value) && value != null)
+		{
+			value.lastSetupTime = 0f;
+		}
+		if (cfgColliderDisableSeconds != null && cfgColliderDisableSeconds.Value > 0f)
+		{
+			ChaControl male = KsApi.Cha(action);
+			if (male != null)
+			{
+				DisableMaleDanColliders(male, cfgColliderDisableSeconds.Value);
+			}
+			ChaControl male2 = KsApi.Cha(KsApi.Partner2(action));
+			if (male2 != null)
+			{
+				DisableMaleDanColliders(male2, cfgColliderDisableSeconds.Value);
+			}
+		}
+	}
+
+	private static void PatchMmfFinish(Harmony harmony)
+	{
+		Type type = KsApi.Find("HSession.GuestActions.PistonMultiMales");
+		if (type == null)
+		{
+			return;
+		}
+		try
+		{
+			MethodInfo methodInfo = AccessTools.Method(type, "IE_Finish");
+			MethodInfo methodInfo2 = ((methodInfo != null) ? AccessTools.EnumeratorMoveNext(methodInfo) : null);
+			if (methodInfo2 != null)
+			{
+				harmony.Patch(methodInfo2, new HarmonyMethod(typeof(KsPlugBPGuestBridge), "PistonMultiMales_FinishMoveNext_Prefix"));
+			}
+		}
+		catch (Exception ex)
+		{
+			Log.LogWarning("[KsApi] MMF へのパッチに失敗しました（MMF の機能は無効）: " + ex.Message);
+		}
+	}
+
+	/// <summary>肌エフェクトの値を変えた女性のテクスチャを、まとめて 1 回だけ更新する（1.3.1。値の変更だけでは見た目が変わらない環境があるため）。</summary>
+	private static void FlushSkinTextures()
+	{
+		if (skinDirty.Count == 0)
+		{
+			return;
+		}
+		foreach (Component item in skinDirty)
+		{
+			if (item == null)
+			{
+				continue;
+			}
+			try
+			{
+				Type type = item.GetType();
+				if (!skinRefreshMethods.TryGetValue(type, out var value))
+				{
+					value = AccessTools.Method(type, "UpdateAllTextures") ?? AccessTools.Method(type, "UpdateTextures") ?? AccessTools.Method(type, "ApplyTextures");
+					skinRefreshMethods[type] = value;
+				}
+				if (value != null)
+				{
+					value.Invoke(item, (value.GetParameters().Length == 0) ? null : new object[1] { true });
+				}
+			}
+			catch (Exception)
+			{
+			}
+		}
+		skinDirty.Clear();
+	}
+
+	private static void PatchThreePAction(Harmony harmony, string relativeTypeName, string startMethod, string finishPrefix)
+	{
+		Type type = KsApi.Find(relativeTypeName);
+		if (type == null)
+		{
+			return;
+		}
+		try
+		{
+			MethodInfo methodInfo = AccessTools.Method(type, startMethod);
+			if (methodInfo != null)
+			{
+				harmony.Patch(methodInfo, new HarmonyMethod(typeof(KsPlugBPGuestBridge), "TrackGuestAction_Prefix"));
+			}
+			MethodInfo methodInfo2 = AccessTools.Method(type, "IE_Finish");
+			if (methodInfo2 != null)
+			{
+				harmony.Patch(methodInfo2, new HarmonyMethod(typeof(KsPlugBPGuestBridge), "DelayGuestFinish_Prefix"));
+				MethodInfo methodInfo3 = AccessTools.EnumeratorMoveNext(methodInfo2);
+				if (methodInfo3 != null)
+				{
+					harmony.Patch(methodInfo3, new HarmonyMethod(typeof(KsPlugBPGuestBridge), finishPrefix));
+				}
+			}
+		}
+		catch (Exception ex)
+		{
+			Log.LogWarning("[KsApi] " + type.FullName + " へのパッチに失敗しました（3P の機能は無効）: " + ex.Message);
+		}
+	}
+
+	internal static ManualLogSource LogSource
+	{
+		get
+		{
+			return Log;
+		}
+	}
+
+	internal static float PistonToServiceRate
+	{
+		get
+		{
+			return (cfgPistonToServiceRate != null) ? cfgPistonToServiceRate.Value : 10f;
+		}
+	}
+
+	internal static float ServiceToPistonRate
+	{
+		get
+		{
+			return (cfgServiceToPistonRate != null) ? cfgServiceToPistonRate.Value : 90f;
+		}
+	}
+
+	/// <summary>移行の配置の判断に使う、シーンにいる全員（登録済みの男女と、行動中の招待キャラ）。</summary>
+	internal static List<ChaControl> Occupants()
+	{
+		List<ChaControl> list = new List<ChaControl>();
+		for (int i = 0; i < registeredMales.Count; i++)
+		{
+			if (registeredMales[i] != null && !list.Contains(registeredMales[i]))
+			{
+				list.Add(registeredMales[i]);
+			}
+		}
+		for (int j = 0; j < registeredFemales.Count; j++)
+		{
+			if (registeredFemales[j] != null && !list.Contains(registeredFemales[j]))
+			{
+				list.Add(registeredFemales[j]);
+			}
+		}
+		foreach (ChaControl key in guestActiveActionMap.Keys)
+		{
+			if (key != null && !list.Contains(key))
+			{
+				list.Add(key);
+			}
+		}
+		return list;
+	}
+
+	/// <summary>招待キャラの男性（登録済みの男性から主役の男を除いたもの）。</summary>
+	internal static List<ChaControl> GuestMales()
+	{
+		List<ChaControl> list = new List<ChaControl>();
+		ChaControl mainBoyCha = GetMainBoyCha();
+		for (int i = 0; i < registeredMales.Count; i++)
+		{
+			ChaControl chaControl = registeredMales[i];
+			if (chaControl != null && chaControl != mainBoyCha && (i > 0 || mainBoyCha == null))
+			{
+				list.Add(chaControl);
+			}
+		}
+		return list;
 	}
 
 	private static void SetGuestBreastPhysics(ChaControl female, bool enable)
@@ -1836,6 +2267,104 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		}
 	}
 
+	/// <summary>3P の従属の女性 → 組（男・相手）の女性（1.3.2）。3P の 3 人は同じ速度・同じ状態でないと、IK の相手の骨が引き伸ばされて体勢が崩れる。</summary>
+	private static readonly Dictionary<ChaControl, ChaControl> threePFollowers = new Dictionary<ChaControl, ChaControl>();
+
+	private static readonly HashSet<ChaControl> threePLeaders = new HashSet<ChaControl>();
+
+	private static readonly Dictionary<ChaControl, ChaControl> threePFollowerOf = new Dictionary<ChaControl, ChaControl>();
+
+	/// <summary>IK の切り替えを少し遅らせるための予約（行動 → 状態名と時刻）。CrossFade と同時だと手が一瞬で移るため。</summary>
+	private static readonly Dictionary<object, KeyValuePair<string, float>> pendingIkSync = new Dictionary<object, KeyValuePair<string, float>>();
+
+	private static readonly List<object> pendingIkKeys = new List<object>();
+
+	private static void CollectThreePFollowers()
+	{
+		threePFollowers.Clear();
+		threePLeaders.Clear();
+		threePFollowerOf.Clear();
+		foreach (GuestPairState pair in guestPairs.Values)
+		{
+			if (pair == null || pair.male == null || pair.partner == null)
+			{
+				continue;
+			}
+			object action = KsApi.GAction(KsApi.AiOfCha(pair.male));
+			if (action == null)
+			{
+				continue;
+			}
+			ChaControl p2 = KsApi.Cha(KsApi.Partner2(action));
+			if (p2 == null)
+			{
+				continue;
+			}
+			ChaControl p1 = KsApi.Cha(KsApi.Partner1(action));
+			ChaControl other = (p1 == pair.partner) ? p2 : p1;
+			if (other != null && other != pair.partner)
+			{
+				threePFollowers[other] = pair.partner;
+				threePLeaders.Add(pair.partner);
+				threePFollowerOf[pair.partner] = other;
+			}
+		}
+	}
+
+	/// <summary>3P の状態のランダム化をしてよいか（1.3.3）。ksPlug 側が弱か強で、挿入・終了・入れ替え・解散の最中でないとき。</summary>
+	private static bool ThreePStateRandomOk(ChaControl male)
+	{
+		if (cfgThreePStateRandom == null || !cfgThreePStateRandom.Value || male == null)
+		{
+			return false;
+		}
+		object action = KsApi.GAction(KsApi.AiOfCha(male));
+		if (action == null || !KsApi.IsAlive(action))
+		{
+			return false;
+		}
+		string cur = KsApi.CurStateName(action);
+		if (cur != "WLoop" && cur != "SLoop")
+		{
+			return false;
+		}
+		Traverse t = Traverse.Create(action);
+		string[] busy = new string[4] { "inFinish", "inInsertion", "waitSwap", "inDetach" };
+		for (int i = 0; i < busy.Length; i++)
+		{
+			object v = t.Field(busy[i]).GetValue();
+			if (v is bool && (bool)v)
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	private static void FlushPendingIkSync()
+	{
+		if (pendingIkSync.Count == 0)
+		{
+			return;
+		}
+		pendingIkKeys.Clear();
+		pendingIkKeys.AddRange(pendingIkSync.Keys);
+		for (int i = 0; i < pendingIkKeys.Count; i++)
+		{
+			object key = pendingIkKeys[i];
+			KeyValuePair<string, float> p = pendingIkSync[key];
+			if (!KsApi.IsAlive(key))
+			{
+				pendingIkSync.Remove(key);
+			}
+			else if (Time.time >= p.Value)
+			{
+				pendingIkSync.Remove(key);
+				KsApi.SyncIkToState(key, p.Key);
+			}
+		}
+	}
+
 	private static void UpdateGuestActionSpeed()
 	{
 		if (registeredMales.Count <= 1 && registeredFemales.Count <= 1)
@@ -1863,6 +2392,8 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 			return;
 		}
 		ChaControl mainFemaleCha = GetMainFemaleCha();
+		CollectThreePFollowers();
+		FlushPendingIkSync();
 		float deltaTime = Time.deltaTime;
 		float min = 1.35f;
 		float max = 1.5f;
@@ -1878,6 +2409,13 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 				continue;
 			}
 			Animator animBody = chaControl3.animBody;
+			if (threePFollowers.TryGetValue(chaControl3, out var threePLeader) && threePLeader != null && threePLeader.animBody != null)
+			{
+				float leaderSpeed = threePLeader.animBody.speed;
+				animBody.speed = leaderSpeed;
+				appliedSpeedMap[animBody] = leaderSpeed;
+				continue;
+			}
 			AnimatorStateInfo currentAnimatorStateInfo = animBody.GetCurrentAnimatorStateInfo(0);
 			bool num = currentAnimatorStateInfo.shortNameHash == hashIdle || currentAnimatorStateInfo.IsName("IN_Start") || currentAnimatorStateInfo.IsName("IN_Loop") || currentAnimatorStateInfo.IsName("OUT_Start") || currentAnimatorStateInfo.IsName("OUT_Loop") || currentAnimatorStateInfo.IsName("A_IN_Start") || currentAnimatorStateInfo.IsName("A_IN_Loop") || currentAnimatorStateInfo.IsName("A_OUT_Start") || currentAnimatorStateInfo.IsName("A_OUT_Loop") || currentAnimatorStateInfo.IsName("M_IN_Start") || currentAnimatorStateInfo.IsName("M_IN_Loop") || currentAnimatorStateInfo.IsName("M_OUT_Start") || currentAnimatorStateInfo.IsName("M_OUT_Loop") || currentAnimatorStateInfo.shortNameHash == hashFinish || currentAnimatorStateInfo.shortNameHash == hashOrgasm || currentAnimatorStateInfo.shortNameHash == hashShasei;
 			femaleToPairMap.TryGetValue(chaControl3, out var value);
@@ -1928,7 +2466,8 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 					guestTargetSpeeds[chaControl3] = UnityEngine.Random.Range(min3, max3);
 					break;
 				}
-				if (num2 && num4 != num3)
+				bool isThreeP = threePLeaders.Contains(chaControl3);
+				if (num2 && num4 != num3 && (!isThreeP || ThreePStateRandomOk(chaControl4)))
 				{
 					string stateName = num4 switch
 					{
@@ -1936,13 +2475,25 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 						0 => flag ? "A_WLoop" : "WLoop", 
 						_ => flag ? "A_OLoop" : "OLoop", 
 					};
-					float fixedTimeOffset = currentAnimatorStateInfo.normalizedTime % 1f;
+					float fixedTimeOffset = (currentAnimatorStateInfo.normalizedTime % 1f) * currentAnimatorStateInfo.length;
 					guestAnimHoldUntil[animBody] = Time.time + 5f;
 					animBody.CrossFadeInFixedTime(stateName, 0.9f, 0, fixedTimeOffset);
 					if (chaControl4 != null && chaControl4.animBody != null)
 					{
 						guestAnimHoldUntil[chaControl4.animBody] = Time.time + 5f;
 						chaControl4.animBody.CrossFadeInFixedTime(stateName, 0.9f, 0, fixedTimeOffset);
+					}
+					if (isThreeP)
+					{
+						if (threePFollowerOf.TryGetValue(chaControl3, out var threePFol) && threePFol != null && threePFol.animBody != null)
+						{
+							threePFol.animBody.CrossFadeInFixedTime(stateName, 0.9f, 0, fixedTimeOffset);
+						}
+						object threePAction = (chaControl4 != null) ? KsApi.GAction(KsApi.AiOfCha(chaControl4)) : null;
+						if (threePAction != null)
+						{
+							pendingIkSync[threePAction] = new KeyValuePair<string, float>(stateName, Time.time + 0.45f);
+						}
 					}
 				}
 			}
@@ -2521,6 +3072,8 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		}
 		heldFinishAlive?.Clear();
 		finishBypassInstance = null;
+		BuddyRotation.Reset();
+		BallBones.Restore();
 		SafeResetStep("CleanupGuestVoices", CleanupGuestVoices);
 		SafeResetStep("CleanupGuestSE", CleanupGuestSE);
 		SafeResetStep("RestoreAllDanColliders", RestoreAllDanColliders);
@@ -2535,6 +3088,8 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		femaleToPairMap?.Clear();
 		activeGuestActions?.Clear();
 		guestActiveActionMap?.Clear();
+		recentMmfPoses.Clear();
+		skinDirty.Clear();
 		genitalBoneCache?.Clear();
 		danTipBoneCache?.Clear();
 		danRootBoneCache?.Clear();
@@ -2553,6 +3108,7 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		defaultDanBaseLengthMap?.Clear();
 		guestTargetSpeeds?.Clear();
 		guestAnimHoldUntil?.Clear();
+		pendingIkSync.Clear();
 		guestSpeedChangeTimers?.Clear();
 		nextGuestSETime?.Clear();
 		prevPistonDist?.Clear();
@@ -3411,6 +3967,10 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 			if (num2 != num)
 			{
 				value.SetValue(ctrl, num2, null);
+				if (cfgSkinRefreshTextures != null && cfgSkinRefreshTextures.Value)
+				{
+					skinDirty.Add(ctrl);
+				}
 			}
 		}
 	}

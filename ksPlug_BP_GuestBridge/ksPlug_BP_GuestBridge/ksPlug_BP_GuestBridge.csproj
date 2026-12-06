@@ -7,7 +7,7 @@
   <PropertyGroup>
     <TargetFramework>net46</TargetFramework>
     <LangVersion>latest</LangVersion>
-    <Version>1.2.0</Version>
+    <Version>1.3.3</Version>
     <Product>ksPlug_BP_GuestBridge</Product>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <GenerateAssemblyInfo>True</GenerateAssemblyInfo>
@@ -27,6 +27,8 @@
   <ItemGroup>
     <Compile Include="KsPlugBPGuestBridge.cs" />
     <Compile Include="KsApi.cs" />
+    <Compile Include="BuddyRotation.cs" />
+    <Compile Include="BallBones.cs" />
   </ItemGroup>
 
   <ItemGroup>
