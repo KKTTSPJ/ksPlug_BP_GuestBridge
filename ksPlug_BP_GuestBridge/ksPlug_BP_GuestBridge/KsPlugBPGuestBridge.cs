@@ -11,7 +11,7 @@ using BepInEx.Logging;
 using HarmonyLib;
 using UnityEngine;
 
-[BepInPlugin("custom.kks.ksplug.bp.guestbridge", "ksPlug BP Guest Bridge", "1.3.3")]
+[BepInPlugin("custom.kks.ksplug.bp.guestbridge", "ksPlug BP Guest Bridge", "1.3.4")]
 [BepInDependency("ksPlug.Katarsys", BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency("ksPlugVR.Katarsys", BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency("animal42069.KKSbetterpenetration", BepInDependency.DependencyFlags.HardDependency)]
@@ -132,6 +132,17 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 	private static ConfigEntry<bool> cfgMmfRandomPose;
 
 	private static ConfigEntry<bool> cfgThreePStateRandom;
+
+	public enum SpotPoseMode
+	{
+		Off,
+		SitDesk,
+		SitDeskWall
+	}
+
+	private static ConfigEntry<SpotPoseMode> cfgSpotPoseMode;
+
+	private static ConfigEntry<bool> cfgSpotProps;
 
 	private static ConfigEntry<bool> cfgSkinRefreshTextures;
 
@@ -485,6 +496,8 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		cfgEnableGuestSkinEffects = base.Config.Bind("General", "招待キャラのSkinEffects連動有効化", defaultValue: true, "招待女性の汗・紅潮・中出し汁・ぶっかけ・よだれ・涙を自動反映します");
 		cfgSkinRefreshTextures = base.Config.Bind("General", "招待キャラのSkinEffectsの見た目を更新", defaultValue: true, "招待女性の肌エフェクトの値を変えたあと、SkinEffects のテクスチャ更新も呼びます（1.3.1。値を変えても見た目が変わらない環境の対策。重く感じる場合はオフ）");
 		cfgThreePStateRandom = base.Config.Bind("AI Behavior", "3Pの強弱（弱・強）をランダムに切り替える", defaultValue: true, "招待バディの 3P で、弱・強の動きを乱数で切り替えます（1.3.3）。見た目を変えたあと、ksPlug の IK（手の位置など）も同じ状態に合わせます。崩れる体位があるときはオフ（その場合、速度のランダム化だけが効きます）");
+		cfgSpotPoseMode = base.Config.Bind("AI Behavior", "ランダムの体位に椅子・机などの体位を含める", SpotPoseMode.Off, "招待バディの【挿入】のランダムな体位選びに、椅子・机（SitDesk）または椅子・机・壁（SitDeskWall）の体位も含めます（1.3.4。既定はオフ）。Bind していない組だけが対象です（机・椅子に Bind した組は、その範囲の体位のまま）。家具が無い場所では体が浮く・めり込むことがあります");
+		cfgSpotProps = base.Config.Bind("AI Behavior", "椅子・机の体位のとき簡易の椅子・机を出す", defaultValue: true, "Bind していない招待ペアが椅子・机の体位になったとき、足元に簡易の椅子・机（コライダー無し）を出します（1.3.4）。「ランダムの体位に椅子・机などの体位を含める」がオフのときは何も出しません。高さや位置は F7 の窓で体位ごとに調整できます");
 		cfgMmfRandomPose = base.Config.Bind("AI Behavior", "MMFの体位をランダムに切り替える", defaultValue: false, "招待バディの MMF（男2人・女1人）で、絶頂のあとに MMF の体位の中から別の体位を選んで続けます（1.3.1。既定はオフ。元の動作は同じ体位のまま続けるか離脱）");
 		cfgVaginalOpenBoost = base.Config.Bind("General", "膣・アナルの開閉強調倍率", 1.35f, new ConfigDescription("招待女性のピストン深度に応じた膣・アナルの開閉強調倍率（1.0で標準）", new AcceptableValueRange<float>(1f, 3f)));
 		cfgPistonDurationMultiplier = base.Config.Bind("AI Behavior", "挿入の継続時間倍率", 2f, new ConfigDescription("招待バディの【挿入】が絶頂（射精）するまでの時間倍率（2.0で2倍長持ち、1.0で標準）", new AcceptableValueRange<float>(0.5f, 5f)));
@@ -1155,6 +1168,7 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 			LoadPoseOffsetsFromFile();
 		}
 		FreezeGuestActionsDuringPause();
+		SpotProps.Update(activeGuestActions, cfgSpotProps != null && cfgSpotProps.Value && cfgSpotPoseMode != null && cfgSpotPoseMode.Value != SpotPoseMode.Off, IsMainSideFemale);
 		if (customPenTargetCache == null)
 		{
 			customPenTargetCache = new Dictionary<Transform, Transform>();
@@ -1801,7 +1815,7 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 				}
 				else
 				{
-					IList value4 = traverse2.Field("availableAll").GetValue() as IList;
+					IList value4 = BuildRandomPosePool(value2, traverse2.Field("availableAll").GetValue() as IList);
 					if (value4 != null && value4.Count > 1)
 					{
 						string text3 = ((animObj != null) ? (animObj.ToString() + "_" + animObj.GetHashCode()) : "");
@@ -3049,6 +3063,40 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		}
 	}
 
+	/// <summary>ランダムな体位選びの候補（1.3.4）。設定が有効で、Bind していない組のときだけ、椅子・机（・壁）の体位を足す。便器の体位は除く。</summary>
+	public static IList BuildRandomPosePool(object action, IList basePool)
+	{
+		try
+		{
+			if (cfgSpotPoseMode == null || cfgSpotPoseMode.Value == SpotPoseMode.Off || basePool == null || KsApi.BindFamilyName(action).Length != 0)
+			{
+				return basePool;
+			}
+			List<object> extra = KsApi.SpotPoses(action, cfgSpotPoseMode.Value == SpotPoseMode.SitDeskWall);
+			if (extra.Count == 0)
+			{
+				return basePool;
+			}
+			List<object> result = new List<object>();
+			for (int i = 0; i < basePool.Count; i++)
+			{
+				result.Add(basePool[i]);
+			}
+			for (int j = 0; j < extra.Count; j++)
+			{
+				if (!result.Contains(extra[j]) && extra[j].ToString().IndexOf("Toilet", StringComparison.OrdinalIgnoreCase) < 0)
+				{
+					result.Add(extra[j]);
+				}
+			}
+			return result;
+		}
+		catch (Exception)
+		{
+			return basePool;
+		}
+	}
+
 	private static void SafeResetStep(string name, Action step)
 	{
 		try
@@ -3076,6 +3124,7 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		BallBones.Restore();
 		SafeResetStep("CleanupGuestVoices", CleanupGuestVoices);
 		SafeResetStep("CleanupGuestSE", CleanupGuestSE);
+		SafeResetStep("CleanupSpotProps", SpotProps.Cleanup);
 		SafeResetStep("RestoreAllDanColliders", RestoreAllDanColliders);
 		SafeResetStep("CleanupGuestSkinEffects", CleanupGuestSkinEffects);
 		isGuestPosePaused = false;
@@ -4668,6 +4717,7 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		GUILayout.EndHorizontal();
 		GUILayout.EndVertical();
 		GUILayout.EndArea();
+		SpotProps.DrawGui();
 		GUI.depth = depth;
 	}
 

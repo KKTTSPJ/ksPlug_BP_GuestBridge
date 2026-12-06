@@ -874,6 +874,60 @@ internal static class KsApi
 		}
 	}
 
+	/// <summary>体位（AnimInfo）の plugName。無ければ空文字。</summary>
+	public static string PlugName(object anim)
+	{
+		if (anim == null)
+		{
+			return string.Empty;
+		}
+		try
+		{
+			Traverse t = Traverse.Create(anim);
+			return ((t.Property("plugName").GetValue() ?? t.Field("plugName").GetValue()) as string) ?? string.Empty;
+		}
+		catch (Exception)
+		{
+			return string.Empty;
+		}
+	}
+
+	/// <summary>ksPlug の静的な体位一覧（椅子 availableSit・机 availableDesk・壁 availableWall。gayRelation のときは availableAnal*）。無ければ空（1.3.4）。</summary>
+	public static List<object> SpotPoses(object ga, bool includeWall)
+	{
+		List<object> result = new List<object>();
+		if (ga == null)
+		{
+			return result;
+		}
+		try
+		{
+			object gay = Traverse.Create(ga).Field("gayRelation").GetValue();
+			string prefix = (gay is bool && (bool)gay) ? "availableAnal" : "available";
+			string[] names = includeWall ? new string[3] { "Sit", "Desk", "Wall" } : new string[2] { "Sit", "Desk" };
+			foreach (string n in names)
+			{
+				FieldInfo fi = AccessTools.Field(ga.GetType(), prefix + n);
+				System.Collections.IList l = (fi != null) ? (fi.GetValue(null) as System.Collections.IList) : null;
+				if (l == null)
+				{
+					continue;
+				}
+				for (int i = 0; i < l.Count; i++)
+				{
+					if (l[i] != null && !result.Contains(l[i]))
+					{
+						result.Add(l[i]);
+					}
+				}
+			}
+		}
+		catch (Exception)
+		{
+		}
+		return result;
+	}
+
 	/// <summary>行動が選べる体位の一覧（GuestAction.GetAvailableAnimInfos。Piston は availableAll、3P は Lay/Sit の一覧、Service は手・口・胸など）。無ければ null。</summary>
 	public static System.Collections.IList AvailableAnimInfos(object ga)
 	{

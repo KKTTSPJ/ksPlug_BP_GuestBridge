@@ -296,7 +296,7 @@ internal static class BuddyRotation
 		{
 			yield break;
 		}
-		System.Collections.IList list = KsApi.AvailableAnimInfos(action);
+		System.Collections.IList list = KsPlugBPGuestBridge.BuildRandomPosePool(action, KsApi.AvailableAnimInfos(action));
 		object cur = KsApi.Anim(action);
 		List<object> cands = new List<object>();
 		if (list != null)
