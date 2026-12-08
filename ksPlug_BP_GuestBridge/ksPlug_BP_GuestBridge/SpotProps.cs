@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Text;
 using BepInEx;
+using BepInEx.Configuration;
 using UnityEngine;
 
 /// <summary>
@@ -36,7 +37,53 @@ internal static class SpotProps
 
 	private static int failures;
 
-	private static Rect guiRect = new Rect(30f, 80f, 330f, 270f);
+	// 既存の F7 窓（x 40〜380）の右隣。
+	private static Rect guiRect = new Rect(390f, 120f, 330f, 270f);
+
+	private static Rect savedRect;
+
+	private static bool posApplied;
+
+	private static int drawnFrame = -100;
+
+	/// <summary>窓の位置の保存先（"x,y"）。プラグインが設定を作ってから入れる。</summary>
+	public static ConfigEntry<string> PosEntry;
+
+	/// <summary>"x,y" の文字列を Rect の位置に反映する（画面の外に出ないように収める）。空や不正な値は何もしない。</summary>
+	public static Rect ApplyPos(Rect r, string text)
+	{
+		try
+		{
+			if (string.IsNullOrEmpty(text))
+			{
+				return r;
+			}
+			string[] p = text.Split(',');
+			float x, y;
+			if (p.Length != 2 || !float.TryParse(p[0], NumberStyles.Float, CultureInfo.InvariantCulture, out x) || !float.TryParse(p[1], NumberStyles.Float, CultureInfo.InvariantCulture, out y))
+			{
+				return r;
+			}
+			x = Mathf.Clamp(x, 0f, Mathf.Max(0f, Screen.width - 120f));
+			y = Mathf.Clamp(y, 0f, Mathf.Max(0f, Screen.height - 60f));
+			return new Rect(x, y, r.width, r.height);
+		}
+		catch (Exception)
+		{
+			return r;
+		}
+	}
+
+	public static string FormatPos(Rect r)
+	{
+		return r.x.ToString("0", CultureInfo.InvariantCulture) + "," + r.y.ToString("0", CultureInfo.InvariantCulture);
+	}
+
+	/// <summary>小道具の窓の上にマウスがあるか（窓を描いているときだけ true。カメラ操作を止める判定に使う）。</summary>
+	public static bool IsMouseOver(Vector2 guiPoint)
+	{
+		return Time.frameCount - drawnFrame <= 3 && guiRect.Contains(guiPoint);
+	}
 
 	private static string OffsetsPath
 	{
@@ -262,11 +309,27 @@ internal static class SpotProps
 		{
 			return;
 		}
+		if (!posApplied)
+		{
+			posApplied = true;
+			if (PosEntry != null)
+			{
+				guiRect = ApplyPos(guiRect, PosEntry.Value);
+			}
+			savedRect = guiRect;
+		}
+		drawnFrame = Time.frameCount;
 		guiRect = GUILayout.Window(987654, guiRect, delegate
 		{
 			GuiBody(target);
 			GUI.DragWindow();
 		}, "小道具（椅子・机）の位置調整");
+		Event ev = Event.current;
+		if (ev != null && ev.rawType == EventType.MouseUp && PosEntry != null && (guiRect.x != savedRect.x || guiRect.y != savedRect.y))
+		{
+			savedRect = guiRect;
+			PosEntry.Value = FormatPos(guiRect);
+		}
 	}
 
 	private static void GuiBody(Entry e)

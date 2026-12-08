@@ -11,7 +11,7 @@ using BepInEx.Logging;
 using HarmonyLib;
 using UnityEngine;
 
-[BepInPlugin("custom.kks.ksplug.bp.guestbridge", "ksPlug BP Guest Bridge", "1.3.4")]
+[BepInPlugin("custom.kks.ksplug.bp.guestbridge", "ksPlug BP Guest Bridge", "1.3.5")]
 [BepInDependency("ksPlug.Katarsys", BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency("ksPlugVR.Katarsys", BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency("animal42069.KKSbetterpenetration", BepInDependency.DependencyFlags.HardDependency)]
@@ -143,6 +143,14 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 	private static ConfigEntry<SpotPoseMode> cfgSpotPoseMode;
 
 	private static ConfigEntry<bool> cfgSpotProps;
+
+	private static ConfigEntry<string> cfgEditorWinPos;
+
+	private static readonly Dictionary<ChaControl, GuestPairState> threePLeaderPair = new Dictionary<ChaControl, GuestPairState>();
+
+	private static readonly Dictionary<ChaControl, ChaControl> lastThreePLeader = new Dictionary<ChaControl, ChaControl>();
+
+	private static float nextThreePDiag;
 
 	private static ConfigEntry<bool> cfgSkinRefreshTextures;
 
@@ -522,6 +530,9 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		cfgHotkeyTogglePause = base.Config.Bind("Pose Offset Editor", "バディ体位の一時停止キー", new KeyboardShortcut(KeyCode.F8), new ConfigDescription("招待バディの動きと体位進行を一時停止/再開するショートカットキー", null));
 		cfgGuestActionDiagnostics = base.Config.Bind("Debug", "招待ペアの診断ログ", false, "招待ペア（挿入・奉仕）の興奮値・状態・体位の追跡を、一定間隔と絶頂の前後でログに出します。不具合の調査用です。通常はオフのままにしてください（オンにするとログが増えます）");
 		cfgGuestActionDiagInterval = base.Config.Bind("Debug", "招待ペアの診断ログの間隔(秒)", 10f, new ConfigDescription("診断ログを出す間隔", new AcceptableValueRange<float>(2f, 60f)));
+		cfgEditorWinPos = base.Config.Bind("Pose Offset Editor", "調整窓の位置（自動保存）", "", "F7 の調整窓の位置です。窓をドラッグして離すと自動で保存されます（x,y）。空にすると初期位置に戻ります（1.3.5）");
+		poseEditorWindowRect = SpotProps.ApplyPos(poseEditorWindowRect, cfgEditorWinPos.Value);
+		SpotProps.PosEntry = base.Config.Bind("Pose Offset Editor", "小道具の窓の位置（自動保存）", "", "F7 を開いたときの小道具の調整窓の位置です。窓をドラッグして離すと自動で保存されます（x,y）。空にすると初期位置に戻ります（1.3.5）");
 		BuddyRotation.BindConfig(base.Config);
 		BallBones.BindConfig(base.Config);
 		BuddyRotation.Host = this;
@@ -798,6 +809,11 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 			finally
 			{
 				isInternalCall = false;
+			}
+			if (value != null && value.partner != null && value.partner != partner && femaleToPairMap.TryGetValue(value.partner, out var oldMapped) && oldMapped == value)
+			{
+				femaleToPairMap.Remove(value.partner);
+				LogGuestDiag("[3P] 組の女性が変わったので古い登録を消しました: " + value.partner.name + " -> " + partner.name);
 			}
 			GuestPairState guestPairState = new GuestPairState();
 			guestPairState.male = boyCha;
@@ -1183,7 +1199,7 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 			if (showPoseEditorGui)
 			{
 				Vector2 point = new Vector2(Input.mousePosition.x, (float)Screen.height - Input.mousePosition.y);
-				flag = poseEditorWindowRect.Contains(point) || isDraggingWindow;
+				flag = poseEditorWindowRect.Contains(point) || isDraggingWindow || SpotProps.IsMouseOver(point);
 			}
 			if (flag)
 			{
@@ -2298,6 +2314,7 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		threePFollowers.Clear();
 		threePLeaders.Clear();
 		threePFollowerOf.Clear();
+		threePLeaderPair.Clear();
 		foreach (GuestPairState pair in guestPairs.Values)
 		{
 			if (pair == null || pair.male == null || pair.partner == null)
@@ -2315,12 +2332,23 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 				continue;
 			}
 			ChaControl p1 = KsApi.Cha(KsApi.Partner1(action));
-			ChaControl other = (p1 == pair.partner) ? p2 : p1;
-			if (other != null && other != pair.partner)
+			ChaControl leader = pair.partner;
+			if (action.GetType().Name == "Piston3P")
 			{
-				threePFollowers[other] = pair.partner;
-				threePLeaders.Add(pair.partner);
-				threePFollowerOf[pair.partner] = other;
+				// 体位名に sw が付く 3P は、挿入される女性が Partner2（愛撫・奉仕は Partner1）。組の女性が古いままでも、ksPlug の役割に合わせる（1.3.5）。
+				ChaControl inserted = (KsApi.PlugName(KsApi.Anim(action)).IndexOf("sw", StringComparison.Ordinal) >= 0) ? p2 : p1;
+				if (inserted != null)
+				{
+					leader = inserted;
+				}
+			}
+			ChaControl other = (p1 == leader) ? p2 : p1;
+			if (other != null && other != leader)
+			{
+				threePFollowers[other] = leader;
+				threePLeaders.Add(leader);
+				threePFollowerOf[leader] = other;
+				threePLeaderPair[leader] = pair;
 			}
 		}
 	}
@@ -2353,6 +2381,59 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 			}
 		}
 		return true;
+	}
+
+	private static string ChaTag(ChaControl c)
+	{
+		return (c == null) ? "null" : c.name;
+	}
+
+	private static string SpeedText(ChaControl c)
+	{
+		return (c != null && c.animBody != null) ? c.animBody.speed.ToString("F2") : "-";
+	}
+
+	/// <summary>3P の診断ログ（Debug の「招待ペアの診断ログ」がオンのときだけ）。リーダーが変わったときはすぐ、それ以外は「招待ペアの診断ログの間隔(秒)」ごと（1.3.5）。</summary>
+	private static void LogThreePDiag()
+	{
+		if (cfgGuestActionDiagnostics == null || !cfgGuestActionDiagnostics.Value || Log == null)
+		{
+			return;
+		}
+		bool periodic = Time.time >= nextThreePDiag;
+		foreach (GuestPairState pair in guestPairs.Values)
+		{
+			if (pair == null || pair.male == null)
+			{
+				continue;
+			}
+			object action = KsApi.GAction(KsApi.AiOfCha(pair.male));
+			if (action == null)
+			{
+				continue;
+			}
+			ChaControl p2 = KsApi.Cha(KsApi.Partner2(action));
+			if (p2 == null)
+			{
+				continue;
+			}
+			ChaControl p1 = KsApi.Cha(KsApi.Partner1(action));
+			ChaControl leader = threePLeaders.Contains(p1) ? p1 : (threePLeaders.Contains(p2) ? p2 : null);
+			ChaControl prev;
+			lastThreePLeader.TryGetValue(pair.male, out prev);
+			bool changed = prev != leader;
+			lastThreePLeader[pair.male] = leader;
+			if (!changed && !periodic)
+			{
+				continue;
+			}
+			string plug = KsApi.PlugName(KsApi.Anim(action));
+			LogGuestDiag("[3P] " + (changed ? "リーダー変更 " : "") + action.GetType().Name + " pose=" + plug + " sw=" + (plug.IndexOf("sw", StringComparison.Ordinal) >= 0) + " state=" + KsApi.CurStateName(action) + " lookAt=" + ChaTag(pair.partner) + "(" + pair.targetMode + ") P1=" + ChaTag(p1) + " spd=" + SpeedText(p1) + " map=" + (p1 != null && femaleToPairMap.ContainsKey(p1)) + " P2=" + ChaTag(p2) + " spd=" + SpeedText(p2) + " map=" + femaleToPairMap.ContainsKey(p2) + " leader=" + ChaTag(leader) + " male spd=" + SpeedText(pair.male));
+		}
+		if (periodic)
+		{
+			nextThreePDiag = Time.time + Mathf.Max(2f, (cfgGuestActionDiagInterval != null) ? cfgGuestActionDiagInterval.Value : 10f);
+		}
 	}
 
 	private static void FlushPendingIkSync()
@@ -2407,6 +2488,7 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		}
 		ChaControl mainFemaleCha = GetMainFemaleCha();
 		CollectThreePFollowers();
+		LogThreePDiag();
 		FlushPendingIkSync();
 		float deltaTime = Time.deltaTime;
 		float min = 1.35f;
@@ -2433,6 +2515,10 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 			AnimatorStateInfo currentAnimatorStateInfo = animBody.GetCurrentAnimatorStateInfo(0);
 			bool num = currentAnimatorStateInfo.shortNameHash == hashIdle || currentAnimatorStateInfo.IsName("IN_Start") || currentAnimatorStateInfo.IsName("IN_Loop") || currentAnimatorStateInfo.IsName("OUT_Start") || currentAnimatorStateInfo.IsName("OUT_Loop") || currentAnimatorStateInfo.IsName("A_IN_Start") || currentAnimatorStateInfo.IsName("A_IN_Loop") || currentAnimatorStateInfo.IsName("A_OUT_Start") || currentAnimatorStateInfo.IsName("A_OUT_Loop") || currentAnimatorStateInfo.IsName("M_IN_Start") || currentAnimatorStateInfo.IsName("M_IN_Loop") || currentAnimatorStateInfo.IsName("M_OUT_Start") || currentAnimatorStateInfo.IsName("M_OUT_Loop") || currentAnimatorStateInfo.shortNameHash == hashFinish || currentAnimatorStateInfo.shortNameHash == hashOrgasm || currentAnimatorStateInfo.shortNameHash == hashShasei;
 			femaleToPairMap.TryGetValue(chaControl3, out var value);
+			if (threePLeaderPair.TryGetValue(chaControl3, out var leaderPair) && leaderPair != null)
+			{
+				value = leaderPair;
+			}
 			ChaControl chaControl4 = value?.male;
 			if (num)
 			{
@@ -4574,6 +4660,10 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 			}
 			else if (current.type == EventType.MouseUp && current.button == 0)
 			{
+				if (isDraggingWindow && cfgEditorWinPos != null)
+				{
+					cfgEditorWinPos.Value = SpotProps.FormatPos(poseEditorWindowRect);
+				}
 				isDraggingWindow = false;
 			}
 			else if (current.type == EventType.MouseDrag && isDraggingWindow)
