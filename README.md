@@ -5,14 +5,14 @@ English / [日本語](README_ja.md)
 A BepInEx plugin for Koikatsu Sunshine that applies **KKS_BetterPenetration (BP)** to the invited couples of **ksPlug / ksPlugVR** (by Katarsys), and adds a few touches for them: speed, voice, sound effects, skin effects and a per-position offset editor.
 Without it, BP's penetration handling does not apply to the invited pairs, and the man's penis can stick out of the girl's belly or pass through her.
 
-This is version 1.3.5 of a plugin first released by another author as 1.1.0 (see [Credits](#credits)).
+This is version 1.3.6 of a plugin first released by another author as 1.1.0 (see [Credits](#credits)).
 
 - Games: `KoikatsuSunshine` / `KoikatsuSunshine_VR` (not CharaStudio)
 - Requires: BepInEx 5, **KKS_BetterPenetration** (`animal42069.KKSbetterpenetration`), and ksPlug or ksPlugVR
 - The plugin does not reference ksPlug's files. It finds ksPlug's types by name at run time (`ksPlug` in normal mode, `ksPlugVR` in VR), so it does not have to be rebuilt for every ksPlug version. If a type or method is missing, the related feature is turned off with a warning in the log; if ksPlug is not found at all, the plugin turns itself off.
 - Tested in game: ksPlug 1.7.3 (normal: 2-person H and the standard 3-person mode with invited girls, with ksPlugPoseForce 0.1.6 loaded), ksPlugVR 1.7.3 (H, the pose offsets, the editor from the desktop window, pause)
 - Checked without the game: the types and members the plugin needs are found in ksPlug 1.6.7 to 1.7.6 and ksPlugVR 1.7.3 to 1.7.6. Other ksPlug versions have not been run in the game.
-- Version: 1.3.5. **The additions in 1.3.0 to 1.3.5 have not been run in the game yet** (see [Known limits](#known-limits)).
+- Version: 1.3.6. **The additions in 1.3.0 to 1.3.6 have not been run in the game yet** (see [Known limits](#known-limits)).
 - If you use ksPlugPatcher_NRE's `DisableGuestDynamicBones`, use ksPlugPatcher_NRE 0.17.3 or later (earlier versions also stop the bones BP needs, and the penetration shape does not appear on invited girls).
 
 ## What it does
@@ -50,19 +50,21 @@ This is version 1.3.5 of a plugin first released by another author as 1.1.0 (see
 | Voice | Voice on/off, volume, interval, and the experience level used for lines (-1 = from the character) |
 | Pose Offset Editor | Keys for the editor (F7) and the pause (F8) |
 | Debug | Diagnostic log on/off (**off by default**) and its interval |
+| Compatibility | `DisableTrackingCamera`: switch off KKS_TrackingCamera as versions up to 1.3.5 did (off by default) |
 
 The diagnostic log (`[GuestDiag]`, `[PoseDiag]`) writes the state of the invited pair every 10 seconds. Turn it on only when you report a problem; it makes the log larger.
 
 ## Known limits
 
 - Normal-mode and VR H scenes with ksPlug's invited characters.
-- **Not run in the game yet (1.3.0 to 1.3.4):** the desk / chair positions in the random choice, the simple chair / desk props and their F7 adjustment window, 3-person pairs, non-stop rotation, MMF, the Bind (desk / chair / wall) handling, the 3P weak / strong switching with IK, the mouth fix, the random masturbation pose, and VR for these. Report problems with the diagnostic log (Debug) on.
+- **Not run in the game yet (1.3.0 to 1.3.6):** the desk / chair positions in the random choice, the simple chair / desk props and their F7 adjustment window, 3-person pairs, non-stop rotation, MMF, the Bind (desk / chair / wall) handling, the 3P weak / strong switching with IK, the mouth fixes (1.3.2 and 1.3.6), the KKS_TrackingCamera split screen together with this plugin, the random masturbation pose, and VR for these. Report problems with the diagnostic log (Debug) on.
 - In the 3P position `3P_Lay_DblCowgirl_1`, the switching of weak / strong can pull the girls' hands if something goes wrong; turn off the 3P setting in AI Behavior then.
 - The voice categories were changed in 1.2.0 (see below). They were checked in the startup log only, not by ear.
 - Only ksPlug 1.7.3 / ksPlugVR 1.7.3 have been run in the game.
 
 ## Changes in 1.3.x
 
+- 1.3.6: Fixed the main heroine (or another girl of the main couple) losing her lip sync. The plugin fixed the mouth opening of every girl that it did not recognise as the main couple, and the main heroine could fall into that group (for example while the H scene was still loading). Now it changes the mouth and plays guest voices only for girls that are confirmed as invited guests (in a pair or a guest action), waits until the H scene has registered its girls, and on release gives the mouth back to the game's current values. With the diagnostic log (Debug) on, `[Mouth]` lines show when and why a mouth is taken over or released. The plugin no longer switches off KKS_TrackingCamera (the split screen of KKS_FreeHAutoPlay). Earlier versions did this silently; the new setting `[Compatibility] DisableTrackingCamera` (off by default) brings the old behaviour back.
 - 1.3.5: The props window of the F7 editor no longer covers the editor window (it opens to its right), and the game camera is stopped while the mouse is over it (it was only stopped over the editor window). Both window positions are saved to the settings when you drop the window (`[Pose Offset Editor]` "window position (saved automatically)"; empty = default). In 3P positions whose name has `sw` (the girl who is penetrated is the second girl), the plugin now treats the second girl as the penetrated one for speed and weak / strong switching, and drops the old registration of the previous girl when the pair changes. This is a guess from reading the code; the diagnostic log (Debug) now prints a `[3P]` line at the diagnostic log interval and when the leader changes.
 - 1.3.4: New setting `[AI Behavior]` "include desk / chair positions in the random position choice" (Off / SitDesk / SitDeskWall, default Off). When on, the random choice of insertion for a pair that is not bound to furniture also takes ksPlug's desk, chair (and wall) positions (toilet positions are left out; pairs bound to a desk or chair are not touched). When a pair is in a chair or desk position without furniture, simple chair / desk props (no colliders) are shown at her feet (setting on by default, active only when the first setting is on). While the F7 window is open, a second window adjusts the props per position (left-right, height, front-back, rotation) and saves them to `BepInEx/config/KsPlugBPGuestBridge_PropOffsets.txt`. The idea comes from a version modified by the original author; this is a separate implementation. Left out for now: opening the positions for service and 3P, and copying furniture from the map.
 - 1.3.3: Non-stop rotation picks the new position once (it used to step through up to four positions). On a desk, chair or wall, switching between insertion and service keeps the category (it used to leave it and could float). The 3P weak / strong switching is back, with the IK following it.

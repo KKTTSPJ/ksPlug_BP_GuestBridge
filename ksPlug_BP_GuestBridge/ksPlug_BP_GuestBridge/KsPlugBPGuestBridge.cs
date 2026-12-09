@@ -11,7 +11,7 @@ using BepInEx.Logging;
 using HarmonyLib;
 using UnityEngine;
 
-[BepInPlugin("custom.kks.ksplug.bp.guestbridge", "ksPlug BP Guest Bridge", "1.3.5")]
+[BepInPlugin("custom.kks.ksplug.bp.guestbridge", "ksPlug BP Guest Bridge", "1.3.6")]
 [BepInDependency("ksPlug.Katarsys", BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency("ksPlugVR.Katarsys", BepInDependency.DependencyFlags.SoftDependency)]
 [BepInDependency("animal42069.KKSbetterpenetration", BepInDependency.DependencyFlags.HardDependency)]
@@ -94,12 +94,6 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 
 	private static float[] voiceSamples;
 
-	private static FieldInfo mouthOpenMinField;
-
-	private static FieldInfo mouthOpenMaxField;
-
-	private static bool mouthFieldsSearched;
-
 	private static ConfigEntry<float> cfgColliderDisableSeconds;
 
 	private static ConfigEntry<float> cfgOralMouthOpen;
@@ -116,8 +110,8 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 
 	private static Dictionary<ChaControl, float> guestMouthTargets;
 
-	/// <summary>口の開きを上書きする前の OpenMin / OpenMax（1.3.2。上書きをやめるとき元に戻す）。</summary>
-	private static Dictionary<ChaControl, Vector2> guestMouthOriginal = new Dictionary<ChaControl, Vector2>();
+	/// <summary>口の開きを上書き中の女性と、解除時に登録を外す FaceBlendShape。</summary>
+	private static readonly Dictionary<ChaControl, FaceBlendShape> guestMouthOriginal = new Dictionary<ChaControl, FaceBlendShape>();
 
 	private static Dictionary<FaceBlendShape, ChaControl> fbsToGuestMap;
 
@@ -471,7 +465,7 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 
 	private static FieldInfo fHSceneLstFemale;
 
-	private static bool hSceneLstFemaleSearched;
+	private static Type hSceneLstFemaleType;
 
 	private static readonly Dictionary<int, float> pairPrevPistonDist;
 
@@ -490,6 +484,8 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 	private static int lastSmoothedFrame;
 
 	private static bool isUserEditingSliders;
+
+	private static ConfigEntry<bool> cfgDisableTrackingCamera;
 
 	private static ConfigEntry<bool> cfgGuestActionDiagnostics;
 
@@ -528,6 +524,7 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		cfgGuestSEVolume = base.Config.Bind("General", "招待キャラのピストン・奉仕SE音量", 0.6f, new ConfigDescription("招待ペアのピストン・奉仕SEの音量", new AcceptableValueRange<float>(0f, 1.5f)));
 		cfgHotkeyToggleGui = base.Config.Bind("Pose Offset Editor", "専用調整ダイアログの開閉キー", new KeyboardShortcut(KeyCode.F7), new ConfigDescription("体位オフセット調整用の専用ウィンドウを開く/閉じるショートカットキー", null));
 		cfgHotkeyTogglePause = base.Config.Bind("Pose Offset Editor", "バディ体位の一時停止キー", new KeyboardShortcut(KeyCode.F8), new ConfigDescription("招待バディの動きと体位進行を一時停止/再開するショートカットキー", null));
+		cfgDisableTrackingCamera = base.Config.Bind("Compatibility", "DisableTrackingCamera", false, "オンにすると KKS_TrackingCamera（KKS_FreeHAutoPlay の画面分割）の追跡カメラを止めます。以前の版の動作です。通常はオフのままにしてください（1.3.6）");
 		cfgGuestActionDiagnostics = base.Config.Bind("Debug", "招待ペアの診断ログ", false, "招待ペア（挿入・奉仕）の興奮値・状態・体位の追跡を、一定間隔と絶頂の前後でログに出します。不具合の調査用です。通常はオフのままにしてください（オンにするとログが増えます）");
 		cfgGuestActionDiagInterval = base.Config.Bind("Debug", "招待ペアの診断ログの間隔(秒)", 10f, new ConfigDescription("診断ログを出す間隔", new AcceptableValueRange<float>(2f, 60f)));
 		cfgEditorWinPos = base.Config.Bind("Pose Offset Editor", "調整窓の位置（自動保存）", "", "F7 の調整窓の位置です。窓をドラッグして離すと自動で保存されます（x,y）。空にすると初期位置に戻ります（1.3.5）");
@@ -828,7 +825,7 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 			femaleToPairMap[partner] = guestPairState;
 			if (text2 == "Mouth")
 			{
-				SetGuestMouthOpen(partner, cfgOralMouthOpen.Value);
+				SetGuestMouthOpen(partner, cfgOralMouthOpen.Value, "oral");
 			}
 			if (cfgColliderDisableSeconds.Value > 0f)
 			{
@@ -1383,61 +1380,75 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		UpdateGuestActionDiagnostics();
 	}
 
-	/// <summary>口の開きの上書きをやめ、元の OpenMin / OpenMax に戻す（1.3.2）。主役側に加わった子や、リセット時に呼ぶ。
-	/// 戻さないと OpenMin = OpenMax = 0 のままになり、ゲーム本来の口パクが効かず口が閉じたままになる。</summary>
-	private static void ReleaseGuestMouth(ChaControl cha)
+	/// <summary>口の上書きを解除し、ゲームが現在指定している開き具合に戻す。</summary>
+	private static void ReleaseGuestMouth(ChaControl cha, string reason)
 	{
-		if (cha == null)
+		bool hadOverride = guestMouthOriginal.TryGetValue(cha, out var face);
+		guestMouthOriginal.Remove(cha);
+		bool hadTarget = guestMouthTargets.Remove(cha);
+		if (!ReferenceEquals(face, null))
+		{
+			fbsToGuestMap.Remove(face);
+		}
+		if ((!hadOverride && !hadTarget) || cha == null)
 		{
 			return;
 		}
 		try
 		{
-			if (guestMouthOriginal.TryGetValue(cha, out var orig) && cha.mouthCtrl != null)
+			if (cha.mouthCtrl != null)
 			{
-				if (mouthOpenMinField != null)
-				{
-					mouthOpenMinField.SetValue(cha.mouthCtrl, orig.x);
-				}
-				if (mouthOpenMaxField != null)
-				{
-					mouthOpenMaxField.SetValue(cha.mouthCtrl, orig.y);
-				}
+				cha.mouthCtrl.OpenMin = 0f;
+				cha.ChangeMouthOpenMax(cha.fileStatus.mouthOpenMax);
 			}
 		}
-		catch (Exception)
+		catch (Exception ex)
 		{
+			Log?.LogDebug("口の開きの復元に失敗しました: " + ex.Message);
 		}
-		guestMouthOriginal.Remove(cha);
-		if (guestMouthTargets != null)
+		if (cfgGuestActionDiagnostics != null && cfgGuestActionDiagnostics.Value)
 		{
-			guestMouthTargets.Remove(cha);
+			LogGuestDiag($"[Mouth] 口の上書き解除: {cha.name} 理由={reason}");
 		}
 	}
 
-	private static void RestoreAllGuestMouths()
+	private static void RestoreAllGuestMouths(string reason = "reset")
 	{
-		if (guestMouthOriginal == null || guestMouthOriginal.Count == 0)
+		if (guestMouthOriginal.Count == 0)
 		{
 			return;
 		}
 		List<ChaControl> keys = new List<ChaControl>(guestMouthOriginal.Keys);
 		for (int i = 0; i < keys.Count; i++)
 		{
-			ReleaseGuestMouth(keys[i]);
+			ReleaseGuestMouth(keys[i], reason);
 		}
 	}
 
-	private static void SetGuestMouthOpen(ChaControl cha, float openValue)
+	private static void SetGuestMouthOpen(ChaControl cha, float openValue, string reason = null)
 	{
-		if (!(cha == null))
+		if (!IsHSceneFemalesReady() || !IsConfirmedGuestFemale(cha) || cha.mouthCtrl == null)
 		{
-			guestMouthTargets[cha] = openValue;
-			if (cha.fbsCtrl != null)
-			{
-				fbsToGuestMap[cha.fbsCtrl] = cha;
-			}
-			ApplyGuestMouthOpenDirect(cha, openValue);
+			return;
+		}
+		bool firstOverride = !guestMouthOriginal.TryGetValue(cha, out var previousFace);
+		FaceBlendShape face = cha.fbsCtrl;
+		if (!ReferenceEquals(previousFace, null) && !ReferenceEquals(previousFace, face))
+		{
+			fbsToGuestMap.Remove(previousFace);
+		}
+		guestMouthOriginal[cha] = face;
+		guestMouthTargets[cha] = openValue;
+		if (face != null)
+		{
+			fbsToGuestMap[face] = cha;
+		}
+		ApplyGuestMouthOpenDirect(cha, openValue);
+		if (firstOverride && cfgGuestActionDiagnostics != null && cfgGuestActionDiagnostics.Value)
+		{
+			reason = reason ?? (femaleToPairMap.ContainsKey(cha) ? "pair" : "action");
+			bool inSceneFemales = GetHSceneFemales()?.Contains(cha) == true;
+			LogGuestDiag($"[Mouth] 口の上書き開始: {cha.name} 理由={reason} lstFemale内={inSceneFemales} 主役={ChaTag(GetMainFemaleCha())}");
 		}
 	}
 
@@ -1454,27 +1465,10 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 
 	private static void ApplyGuestMouthOpenDirect(ChaControl cha, float openValue)
 	{
-		if (!(cha == null) && cha.mouthCtrl != null)
+		if (cha != null && cha.mouthCtrl != null)
 		{
-			if (!mouthFieldsSearched)
-			{
-				mouthFieldsSearched = true;
-				Type type = cha.mouthCtrl.GetType();
-				mouthOpenMinField = AccessTools.Field(type, "OpenMin");
-				mouthOpenMaxField = AccessTools.Field(type, "OpenMax");
-			}
-			if (!guestMouthOriginal.ContainsKey(cha) && mouthOpenMinField != null && mouthOpenMaxField != null)
-			{
-				guestMouthOriginal[cha] = new Vector2((float)mouthOpenMinField.GetValue(cha.mouthCtrl), (float)mouthOpenMaxField.GetValue(cha.mouthCtrl));
-			}
-			if (mouthOpenMinField != null)
-			{
-				mouthOpenMinField.SetValue(cha.mouthCtrl, openValue);
-			}
-			if (mouthOpenMaxField != null)
-			{
-				mouthOpenMaxField.SetValue(cha.mouthCtrl, openValue);
-			}
+			cha.mouthCtrl.OpenMin = openValue;
+			cha.mouthCtrl.OpenMax = openValue;
 			if (openValue > 0.1f)
 			{
 				cha.ChangeMouthPtn(1);
@@ -1486,14 +1480,30 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 	[HarmonyPatch(typeof(FaceBlendShape), "LateUpdate")]
 	private static void FaceBlendShape_LateUpdate_Postfix(FaceBlendShape __instance)
 	{
-		if (__instance != null && fbsToGuestMap.TryGetValue(__instance, out var value) && value != null && guestMouthTargets.TryGetValue(value, out var value2) && value2 > 0.01f)
+		if (__instance == null || !fbsToGuestMap.TryGetValue(__instance, out var cha) || !guestMouthTargets.TryGetValue(cha, out var openValue))
 		{
-			ApplyGuestMouthOpenDirect(value, value2);
+			return;
+		}
+		if (!IsHSceneFemalesReady())
+		{
+			ReleaseGuestMouth(cha, "scene-not-ready");
+		}
+		else if (!IsConfirmedGuestFemale(cha))
+		{
+			ReleaseGuestMouth(cha, IsMainSideFemale(cha) ? "main-side" : "not-guest");
+		}
+		else if (openValue > 0.01f)
+		{
+			ApplyGuestMouthOpenDirect(cha, openValue);
 		}
 	}
 
 	private void Start()
 	{
+		if (!cfgDisableTrackingCamera.Value)
+		{
+			return;
+		}
 		try
 		{
 			Harmony harmony = new Harmony("custom.kks.ksplug.bp.guestbridge.cam");
@@ -1630,6 +1640,11 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 
 	private static void UpdateAllGuestMouths()
 	{
+		if (!IsHSceneFemalesReady())
+		{
+			RestoreAllGuestMouths("scene-not-ready");
+			return;
+		}
 		if (registeredFemales.Count <= 1)
 		{
 			RestoreAllGuestMouths();
@@ -1639,25 +1654,24 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		{
 			return;
 		}
-		ChaControl mainFemaleCha = GetMainFemaleCha();
 		for (int i = 0; i < registeredFemales.Count; i++)
 		{
 			ChaControl chaControl = registeredFemales[i];
-			if (chaControl == null)
+			if (ReferenceEquals(chaControl, null))
 			{
 				continue;
 			}
-			if (IsMainSideFemale(chaControl))
+			if (!IsConfirmedGuestFemale(chaControl))
 			{
-				if (guestMouthOriginal.ContainsKey(chaControl))
+				if (guestMouthOriginal.ContainsKey(chaControl) || guestMouthTargets.ContainsKey(chaControl))
 				{
-					ReleaseGuestMouth(chaControl);
+					ReleaseGuestMouth(chaControl, IsMainSideFemale(chaControl) ? "main-side" : "not-guest");
 				}
 				continue;
 			}
 			if (femaleToPairMap.TryGetValue(chaControl, out var value) && value != null && value.targetMode == "Mouth")
 			{
-				SetGuestMouthOpen(chaControl, cfgOralMouthOpen.Value);
+				SetGuestMouthOpen(chaControl, cfgOralMouthOpen.Value, "oral");
 				continue;
 			}
 			AudioSource asVoice = chaControl.asVoice;
@@ -1671,7 +1685,7 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 				}
 				float num2 = num / (float)voiceSamples.Length;
 				float openValue = ((num2 > 0.002f) ? Mathf.Clamp(num2 * cfgLipSyncMultiplier.Value, 0.3f, 1f) : 0f);
-				SetGuestMouthOpen(chaControl, openValue);
+				SetGuestMouthOpen(chaControl, openValue, "voice");
 			}
 			else
 			{
@@ -2669,18 +2683,17 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 
 	private static void UpdateGuestVoices()
 	{
-		if (isGuestPosePaused || (cfgEnableGuestVoice != null && !cfgEnableGuestVoice.Value) || registeredFemales.Count <= 1)
+		if (isGuestPosePaused || (cfgEnableGuestVoice != null && !cfgEnableGuestVoice.Value) || registeredFemales.Count <= 1 || !IsHSceneFemalesReady())
 		{
 			return;
 		}
-		ChaControl mainFemaleCha = GetMainFemaleCha();
 		float time = Time.time;
 		float volume = ((cfgGuestVoiceVolume != null) ? cfgGuestVoiceVolume.Value : 0.8f);
 		float num = ((cfgGuestVoiceIntervalScale != null) ? cfgGuestVoiceIntervalScale.Value : 1f);
 		for (int i = 0; i < registeredFemales.Count; i++)
 		{
 			ChaControl chaControl = registeredFemales[i];
-			if (chaControl == null || IsMainSideFemale(chaControl) || !chaControl.gameObject.activeInHierarchy || chaControl.asVoice == null || chaControl.asVoice.isPlaying)
+			if (!IsConfirmedGuestFemale(chaControl) || !chaControl.gameObject.activeInHierarchy || chaControl.asVoice == null || chaControl.asVoice.isPlaying)
 			{
 				continue;
 			}
@@ -3208,6 +3221,7 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		finishBypassInstance = null;
 		BuddyRotation.Reset();
 		BallBones.Restore();
+		RestoreAllGuestMouths();
 		SafeResetStep("CleanupGuestVoices", CleanupGuestVoices);
 		SafeResetStep("CleanupGuestSE", CleanupGuestSE);
 		SafeResetStep("CleanupSpotProps", SpotProps.Cleanup);
@@ -3222,6 +3236,9 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		guestPairs?.Clear();
 		femaleToPairMap?.Clear();
 		activeGuestActions?.Clear();
+		guestActionFemales.Clear();
+		guestActionFemalesFrame = -1;
+		mainSideFemalesFrame = -1;
 		guestActiveActionMap?.Clear();
 		recentMmfPoses.Clear();
 		skinDirty.Clear();
@@ -3789,6 +3806,86 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		nextSkinEffectTick = 0f;
 	}
 
+	private static readonly HashSet<ChaControl> guestActionFemales = new HashSet<ChaControl>();
+
+	private static int guestActionFemalesFrame = -1;
+
+	private static bool IsConfirmedGuestFemale(ChaControl cha)
+	{
+		if (cha == null || IsMainSideFemale(cha))
+		{
+			return false;
+		}
+		// CreateLookAt で同じフレームに登録されたペアも確かめる。
+		if (femaleToPairMap.ContainsKey(cha))
+		{
+			return true;
+		}
+		int frameCount = Time.frameCount;
+		if (frameCount != guestActionFemalesFrame)
+		{
+			guestActionFemalesFrame = frameCount;
+			guestActionFemales.Clear();
+			foreach (object action in activeGuestActions)
+			{
+				if (!KsApi.IsAlive(action))
+				{
+					continue;
+				}
+				ChaControl first = KsApi.PartnerCha(action);
+				ChaControl second = KsApi.Cha(KsApi.Partner2(action));
+				if (first != null && first.sex == 1)
+				{
+					guestActionFemales.Add(first);
+				}
+				if (second != null && second.sex == 1)
+				{
+					guestActionFemales.Add(second);
+				}
+			}
+		}
+		return guestActionFemales.Contains(cha);
+	}
+
+	private static List<ChaControl> GetHSceneFemales()
+	{
+		if (cachedHSceneProc == null)
+		{
+			return null;
+		}
+		Type sceneType = cachedHSceneProc.GetType();
+		if (sceneType != hSceneLstFemaleType)
+		{
+			hSceneLstFemaleType = sceneType;
+			fHSceneLstFemale = AccessTools.Field(sceneType, "lstFemale");
+			if (fHSceneLstFemale != null && !typeof(List<ChaControl>).IsAssignableFrom(fHSceneLstFemale.FieldType))
+			{
+				fHSceneLstFemale = null;
+			}
+		}
+		try
+		{
+			return fHSceneLstFemale?.GetValue(cachedHSceneProc) as List<ChaControl>;
+		}
+		catch (Exception ex)
+		{
+			fHSceneLstFemale = null;
+			Log?.LogDebug("H シーンの lstFemale を取得できませんでした: " + ex.Message);
+			return null;
+		}
+	}
+
+	private static bool IsHSceneFemalesReady()
+	{
+		if (cachedHSceneProc == null)
+		{
+			cachedHSceneProc = FindHSceneObject();
+		}
+		List<ChaControl> females = GetHSceneFemales();
+		// VR などで lstFemale が読めない場合も処理を続ける。
+		return cachedHSceneProc == null || fHSceneLstFemale == null || (females != null && females.Count > 0);
+	}
+
 	private static readonly HashSet<ChaControl> mainSideFemales = new HashSet<ChaControl>();
 
 	private static int mainSideFemalesFrame = -1;
@@ -3803,27 +3900,29 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 		int frameCount = Time.frameCount;
 		if (frameCount != mainSideFemalesFrame)
 		{
-			mainSideFemalesFrame = frameCount;
 			mainSideFemales.Clear();
+			if (cachedHSceneProc == null)
+			{
+				cachedHSceneProc = FindHSceneObject();
+			}
 			ChaControl mainFemaleCha = GetMainFemaleCha();
 			if (mainFemaleCha != null)
 			{
 				mainSideFemales.Add(mainFemaleCha);
 			}
-			if (cachedHSceneProc != null)
+			List<ChaControl> females = GetHSceneFemales();
+			// 読み込み中は同じフレームでも lstFemale に女性が追加される。
+			if (cachedHSceneProc != null && (fHSceneLstFemale == null || (females != null && females.Count > 0)))
 			{
-				if (fHSceneLstFemale == null)
+				mainSideFemalesFrame = frameCount;
+			}
+			if (females != null)
+			{
+				foreach (ChaControl female in females)
 				{
-					fHSceneLstFemale = AccessTools.Field(cachedHSceneProc.GetType(), "lstFemale");
-				}
-				if (fHSceneLstFemale != null && fHSceneLstFemale.GetValue(cachedHSceneProc) is List<ChaControl> list)
-				{
-					for (int i = 0; i < list.Count; i++)
+					if (female != null)
 					{
-						if (list[i] != null)
-						{
-							mainSideFemales.Add(list[i]);
-						}
+						mainSideFemales.Add(female);
 					}
 				}
 			}
@@ -3888,17 +3987,10 @@ public class KsPlugBPGuestBridge : BaseUnityPlugin
 				}
 			}
 		}
-		if (cachedHSceneProc != null)
+		List<ChaControl> females = GetHSceneFemales();
+		if (females != null && females.Count > 0 && females[0] != null)
 		{
-			if (!hSceneLstFemaleSearched)
-			{
-				hSceneLstFemaleSearched = true;
-				fHSceneLstFemale = AccessTools.Field(cachedHSceneProc.GetType(), "lstFemale");
-			}
-			if (fHSceneLstFemale != null && fHSceneLstFemale.GetValue(cachedHSceneProc) is List<ChaControl> list && list.Count > 0 && list[0] != null)
-			{
-				return list[0];
-			}
+			return females[0];
 		}
 		if (registeredFemales.Count <= 0)
 		{
